@@ -15,6 +15,12 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Downloads a replay into the replay folder and opens it with the system's .fafreplay handler.
@@ -23,9 +29,15 @@ import java.nio.file.StandardCopyOption;
 @RequiredArgsConstructor
 @Slf4j
 public class ReplayLauncher {
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(15);
+    /** Covers the whole download, body included. */
+    private static final Duration DOWNLOAD_DEADLINE = Duration.ofMinutes(2);
+    private static final long HANDOFF_TIMEOUT_SECONDS = 10;
+
     private final ReplayStorageService replayStorageService;
     private final HttpClient httpClient = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.ALWAYS)
+            .connectTimeout(CONNECT_TIMEOUT)
             .build();
 
     @Value("${faforever.vault.replay-download-url-format}")
@@ -37,23 +49,43 @@ public class ReplayLauncher {
      * @return true when the replay was downloaded and handed to the OS
      */
     public boolean downloadAndOpen(String replayId) {
-        if (replayId == null || !replayId.matches("\\d+")) {
+        int numericReplayId = parseReplayId(replayId);
+        if (numericReplayId <= 0) {
             log.warn("Cannot start replay: invalid replay id '{}'", replayId);
             return false;
         }
         String replayUrl = String.format(replayDownLoadFormat, replayId);
         Path stagingFilePath = null;
         try {
-            Path resolvedReplayPath = replayStorageService.resolveReplayFile(Integer.parseInt(replayId));
+            Path resolvedReplayPath = replayStorageService.resolveReplayFile(numericReplayId);
             stagingFilePath = replayStorageService.createTemporaryReplayFile("download_" + replayId + "_");
 
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(replayUrl))
+                    .timeout(DOWNLOAD_DEADLINE)
                     .build();
-            HttpResponse<Path> response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(stagingFilePath));
+            CompletableFuture<HttpResponse<Path>> download =
+                    httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofFile(stagingFilePath));
+            HttpResponse<Path> response;
+            try {
+                response = download.get(DOWNLOAD_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                download.cancel(true);
+                throw new IOException("Replay download did not finish within " + DOWNLOAD_DEADLINE.toSeconds() + " s", e);
+            } catch (ExecutionException e) {
+                throw e.getCause() instanceof IOException io ? io : new IOException(e.getCause());
+            } catch (InterruptedException e) {
+                download.cancel(true);
+                throw e;
+            }
 
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                log.error("Failed to download replay {}: HTTP {}", replayId, response.statusCode());
+            // A 204 or a truncated body must not replace a replay already saved under this id
+            long size = Files.size(stagingFilePath);
+            OptionalLong expectedSize = response.headers().firstValueAsLong("Content-Length");
+            if (response.statusCode() != 200 || size == 0
+                    || (expectedSize.isPresent() && expectedSize.getAsLong() != size)) {
+                log.error("Failed to download replay {}: HTTP {}, {} bytes{}", replayId, response.statusCode(), size,
+                        expectedSize.isPresent() ? " of " + expectedSize.getAsLong() : "");
                 Files.deleteIfExists(stagingFilePath);
                 return false;
             }
@@ -61,8 +93,14 @@ public class ReplayLauncher {
             if (!GraphicsEnvironment.isHeadless() && Desktop.isDesktopSupported()
                     && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
                 Desktop.getDesktop().open(resolvedReplayPath.toFile());
-            } else {
-                new ProcessBuilder("cmd", "/c", "start", "", resolvedReplayPath.toAbsolutePath().toString()).start();
+                return true;
+            }
+            Process start = new ProcessBuilder("cmd", "/c", "start", "", resolvedReplayPath.toAbsolutePath().toString()).start();
+            if (!start.waitFor(HANDOFF_TIMEOUT_SECONDS, TimeUnit.SECONDS) || start.exitValue() != 0) {
+                log.error("Could not hand replay {} to the system: start {}", replayId,
+                        start.isAlive() ? "did not return" : "exited with " + start.exitValue());
+                start.destroy();
+                return false;
             }
             return true;
         } catch (IOException | InterruptedException e) {
@@ -79,5 +117,14 @@ public class ReplayLauncher {
             }
             return false;
         }
+    }
+
+    /** The replay id as a positive int, or -1 when it is not one. */
+    private static int parseReplayId(String replayId) {
+        if (replayId == null || !replayId.matches("\\d{1,10}")) {
+            return -1;
+        }
+        long id = Long.parseLong(replayId);
+        return id > 0 && id <= Integer.MAX_VALUE ? (int) id : -1;
     }
 }
