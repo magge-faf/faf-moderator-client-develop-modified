@@ -21,6 +21,7 @@ import com.faforever.moderatorclient.api.domain.ModerationReportService;
 import com.faforever.moderatorclient.api.domain.UserService;
 import com.faforever.moderatorclient.config.ApplicationPaths;
 import com.faforever.moderatorclient.config.TemplateAndReasonConfig;
+import com.faforever.moderatorclient.replay.ReplayLauncher;
 import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.ui.*;
 import com.faforever.moderatorclient.ui.domain.BanInfoFX;
@@ -157,6 +158,7 @@ public class ModerationReportController implements Controller<Region> {
     private final BanService banService;
     private final UserService userService;
     private final ReplayStorageService replayStorageService;
+    private final ReplayLauncher replayLauncher;
     public Button createReportForumReporterButton;
     public Button createReportForumOffenderButton;
     public TableColumn lastActivity;
@@ -392,44 +394,7 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     public void onStartReplay() {
-        String replayId = startReplayButton.getId();
-        String replayUrl = String.format(replayDownLoadFormat, replayId);
-        Path stagingFilePath = null;
-        try {
-            Path resolvedReplayPath = replayStorageService.resolveReplayFile(Integer.parseInt(replayId));
-            stagingFilePath = replayStorageService.createTemporaryReplayFile("download_" + replayId + "_");
-
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(replayUrl))
-                    .build();
-
-            HttpResponse<Path> response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(stagingFilePath));
-
-            if (response.statusCode() >= 200 && response.statusCode() < 300) {
-                Files.move(stagingFilePath, resolvedReplayPath, StandardCopyOption.REPLACE_EXISTING);
-                if (!GraphicsEnvironment.isHeadless() && Desktop.isDesktopSupported()
-                        && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
-                    Desktop.getDesktop().open(resolvedReplayPath.toFile());
-                } else {
-                    new ProcessBuilder("cmd", "/c", "start", "", resolvedReplayPath.toAbsolutePath().toString()).start();
-                }
-            } else {
-                log.error("Failed to download replay {}: HTTP {}", replayId, response.statusCode());
-                Files.deleteIfExists(stagingFilePath);
-            }
-        } catch (IOException | InterruptedException e) {
-            log.error("Failed to start replay {} from {}", replayId, replayUrl, e);
-            if (stagingFilePath != null) {
-                try {
-                    Files.deleteIfExists(stagingFilePath);
-                } catch (IOException cleanupException) {
-                    log.warn("Failed to delete temp file {}", stagingFilePath, cleanupException);
-                }
-            }
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        replayLauncher.downloadAndOpen(startReplayButton.getId());
     }
 
     private void removeTrailingComma(StringBuilder sb) {
