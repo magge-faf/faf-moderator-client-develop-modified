@@ -52,6 +52,8 @@ public class ModVaultController implements Controller<SplitPane> {
 
     private boolean canEdit = false;
     private String selectedModVersionId;
+    /** Increments on every review load and on deselection; only the newest load may fill the table. */
+    private long reviewLoadGeneration;
 
     public SplitPane root;
     public RadioButton searchModByModNameRadioButton;
@@ -110,6 +112,7 @@ public class ModVaultController implements Controller<SplitPane> {
                 toggleModVersionHidingButton.setDisable(true);
                 toggleModVersionRatingButton.setDisable(true);
                 selectedModVersionId = null;
+                reviewLoadGeneration++;
                 modVersionReviews.clear();
                 modVersionReviewSummaryLabel.setText("No version selected");
             } else {
@@ -220,11 +223,12 @@ public class ModVaultController implements Controller<SplitPane> {
     private void loadModVersionReviews(ModVersionFX modVersion) {
         String modVersionId = modVersion.getId();
         selectedModVersionId = modVersionId;
+        long generation = ++reviewLoadGeneration;
         modVersionReviews.clear();
         modVersionReviewSummaryLabel.setText("Loading reviews...");
         CompletableFuture.supplyAsync(() -> modService.getModVersionReviewData(modVersionId))
                 .whenComplete((reviewData, throwable) -> Platform.runLater(() -> {
-                    if (!modVersionId.equals(selectedModVersionId)) {
+                    if (generation != reviewLoadGeneration) {
                         return;
                     }
                     if (throwable != null) {
