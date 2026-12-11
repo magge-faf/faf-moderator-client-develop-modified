@@ -51,6 +51,22 @@ class UserServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void filtersGameHistoryByScoreTimeWhenADateIsGiven() {
+        when(api.getPage(eq(GamePlayerStats.class), any(), eq(1000), eq(1), eq(Collections.emptyMap())))
+                .thenReturn(List.of());
+        java.time.Instant since = java.time.Instant.parse("2025-12-11T00:00:00Z");
+
+        service.getRecentPlayedGames("42", null, Integer.MAX_VALUE, since, loaded -> { });
+
+        var route = org.mockito.ArgumentCaptor.forClass(com.faforever.commons.api.elide.ElideNavigatorOnCollection.class);
+        verify(api).getPage(eq(GamePlayerStats.class), route.capture(), eq(1000), eq(1), eq(Collections.emptyMap()));
+        String url = java.net.URLDecoder.decode(route.getValue().build(), java.nio.charset.StandardCharsets.UTF_8);
+        org.junit.jupiter.api.Assertions.assertTrue(url.contains("player.id==\"42\""), url);
+        org.junit.jupiter.api.Assertions.assertTrue(url.contains("scoreTime=ge=\"2025-12-11T00:00:00Z\""), url);
+    }
+
+    @Test
     void loadsGameParticipantsInBatchesWithoutDuplicates() {
         GamePlayerStats participant = new GamePlayerStats();
         when(api.getAll(eq(GamePlayerStats.class), any())).thenReturn(List.of(participant));

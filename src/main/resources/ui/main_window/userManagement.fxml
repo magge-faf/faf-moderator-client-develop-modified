@@ -254,10 +254,10 @@
                     <Label text="Featured mod"/>
                     <ChoiceBox fx:id="featuredModFilterChoiceBox" minWidth="150.0"/>
                     <Separator orientation="VERTICAL"/>
-                    <Label text="Games to analyze"/>
-                    <TextField fx:id="ratingCheckGamesCountField" accessibleText="Games to analyze" prefWidth="75" promptText="All games">
+                    <Label text="Days to analyze"/>
+                    <TextField fx:id="ratingCheckDaysField" accessibleText="Days to analyze" prefWidth="60" text="365" promptText="All">
                         <tooltip>
-                            <Tooltip text="Number of recent games to use for rating history and indicators. Leave blank for all games."/>
+                            <Tooltip text="Load the games of the last N days for rating history and indicators. Leave blank for all games."/>
                         </tooltip>
                     </TextField>
                     <Button fx:id="openGameAnalysisButton" text="Open Game Analysis"

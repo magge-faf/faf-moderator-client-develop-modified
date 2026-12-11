@@ -246,8 +246,14 @@ public class UserService {
 
     public List<GamePlayerStats> getRecentPlayedGames(@NotNull String userId, FeaturedModFX featuredMod, int limit,
                                                     IntConsumer loadedCountConsumer) {
+        return getRecentPlayedGames(userId, featuredMod, limit, null, loadedCountConsumer);
+    }
+
+    /** Newest games first, at most {@code limit}, only games scored at or after {@code since} when it is set. */
+    public List<GamePlayerStats> getRecentPlayedGames(@NotNull String userId, FeaturedModFX featuredMod, int limit,
+                                                    java.time.Instant since, IntConsumer loadedCountConsumer) {
         final int pageSize = 1000;
-        ElideNavigatorOnCollection<GamePlayerStats> route = playedGamesRoute(userId, featuredMod)
+        ElideNavigatorOnCollection<GamePlayerStats> route = playedGamesRoute(userId, featuredMod, since)
                 .addSortingRule("id", false);
         List<GamePlayerStats> games = new ArrayList<>();
         for (int page = 1; games.size() < limit; page++) {
@@ -284,7 +290,33 @@ public class UserService {
         return participants;
     }
 
+    /** Number of games the player has played with the filter, or empty when the API does not report it. */
+    public java.util.OptionalLong countPlayedGames(@NotNull String userId, FeaturedModFX featuredMod,
+                                                   java.time.Instant since) {
+        ElideNavigatorOnCollection<GamePlayerStats> route = ElideNavigator.of(GamePlayerStats.class).collection()
+                .setFilter(playedGamesFilter(userId, featuredMod, since));
+        try {
+            return fafApi.count(route);
+        } catch (RuntimeException e) {
+            log.warn("Could not count games played by player {}", userId, e);
+            return java.util.OptionalLong.empty();
+        }
+    }
+
+    private static com.github.rutledgepaulv.qbuilders.conditions.Condition<?> playedGamesFilter(
+            String userId, FeaturedModFX featuredMod, java.time.Instant since) {
+        var player = ElideNavigator.qBuilder().string("player.id").eq(userId);
+        var withMod = featuredMod == null ? player
+                : player.and().string("game.featuredMod.technicalName").eq(featuredMod.getTechnicalName());
+        return since == null ? withMod : withMod.and().instant("scoreTime").after(since, false);
+    }
+
     private ElideNavigatorOnCollection<GamePlayerStats> playedGamesRoute(String userId, FeaturedModFX featuredModFX) {
+        return playedGamesRoute(userId, featuredModFX, null);
+    }
+
+    private ElideNavigatorOnCollection<GamePlayerStats> playedGamesRoute(String userId, FeaturedModFX featuredModFX,
+                                                                         java.time.Instant since) {
         log.debug("Searching for games played by player id: {}", userId);
         ElideNavigatorOnCollection<GamePlayerStats> navigator = ElideNavigator.of(GamePlayerStats.class)
                 .collection()
@@ -297,12 +329,7 @@ public class UserService {
                 .addInclude("ratingChanges")
                 .addInclude("ratingChanges.leaderboard")
                 .addSortingRule("scoreTime", false);
-        if (featuredModFX != null) {
-            navigator.setFilter(ElideNavigator.qBuilder().string("game.featuredMod.technicalName").eq(featuredModFX.getTechnicalName())
-                    .and().string("player.id").eq(userId));
-        } else {
-            navigator.setFilter(ElideNavigator.qBuilder().string("player.id").eq(userId));
-        }
+        navigator.setFilter(playedGamesFilter(userId, featuredModFX, since));
         return navigator;
     }
 
