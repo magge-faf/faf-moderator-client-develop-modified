@@ -1,0 +1,229 @@
+package com.faforever.moderatorclient.ui.main_window;
+
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * Toolkit-free pattern checks for the game analysis dialog: rating swings inside a bounded window and
+ * players that keep showing up in the same games.
+ */
+final class GameHistoryPatterns {
+    /** FAF uses team 1 for "no team" (FFA); players on it are never allies. */
+    static final int NO_TEAM = 1;
+
+    private GameHistoryPatterns() {
+    }
+
+    private static final java.util.regex.Pattern LEADING_NUMBER =
+            java.util.regex.Pattern.compile("^\\s*([+-]?\\d+(?:\\.\\d+)?)");
+    private static final java.util.regex.Pattern MINUTES_SECONDS = java.util.regex.Pattern.compile("^\\s*(\\d+):(\\d{2})\\s*$");
+
+    /**
+     * Orders table text by its numeric value: "+12" after "-250", "9:05" before "12:00", "3-15" by its first number.
+     * Blank or non-numeric cells sort after numeric ones.
+     */
+    static final Comparator<String> NUMERIC_TEXT_ORDER = Comparator.nullsLast(
+            Comparator.comparing(GameHistoryPatterns::numericValue, Comparator.nullsLast(Comparator.naturalOrder())));
+
+    private static final java.util.regex.Pattern GAME_ID = java.util.regex.Pattern.compile("\\d{5,}");
+
+    /** Game ids from free text such as "#27741211 #27775170, 27775261", in order, without duplicates. */
+    static List<String> parseGameIds(String text) {
+        if (text == null) return List.of();
+        java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>();
+        java.util.regex.Matcher matcher = GAME_ID.matcher(text);
+        while (matcher.find()) ids.add(matcher.group());
+        return List.copyOf(ids);
+    }
+
+    static Double numericValue(String text) {
+        if (text == null) return null;
+        java.util.regex.Matcher time = MINUTES_SECONDS.matcher(text);
+        if (time.matches()) {
+            return Double.parseDouble(time.group(1)) * 60 + Double.parseDouble(time.group(2));
+        }
+        java.util.regex.Matcher number = LEADING_NUMBER.matcher(text);
+        return number.find() ? Double.parseDouble(number.group(1)) : null;
+    }
+
+    record RatingPoint<T>(T item, int before, int after, OffsetDateTime time) {
+    }
+
+    record RatingSwing<T>(List<RatingPoint<T>> points) {
+        int startRating() {
+            return points.getFirst().before();
+        }
+
+        int endRating() {
+            return points.getLast().after();
+        }
+
+        int change() {
+            return endRating() - startRating();
+        }
+    }
+
+    /**
+     * Finds the largest drop (or rise) from the rating before game i to the rating after a later game j,
+     * where games i..j stay within {@code maxGames} games and, if given, {@code maxSpan} of time.
+     *
+     * @param chronological oldest game first
+     */
+    static <T> Optional<RatingSwing<T>> biggestSwing(List<RatingPoint<T>> chronological, boolean drop,
+                                                     int maxGames, Duration maxSpan) {
+        int bestStart = -1;
+        int bestEnd = -1;
+        int bestChange = 0;
+        for (int i = 0; i < chronological.size(); i++) {
+            RatingPoint<T> start = chronological.get(i);
+            for (int j = i; j < chronological.size() && j - i < maxGames; j++) {
+                RatingPoint<T> end = chronological.get(j);
+                if (maxSpan != null && start.time() != null && end.time() != null
+                        && Duration.between(start.time(), end.time()).compareTo(maxSpan) > 0) {
+                    break;
+                }
+                int change = end.after() - start.before();
+                if (drop ? change < bestChange : change > bestChange) {
+                    bestChange = change;
+                    bestStart = i;
+                    bestEnd = j;
+                }
+            }
+        }
+        if (bestStart < 0) {
+            return Optional.empty();
+        }
+        return Optional.of(new RatingSwing<>(List.copyOf(chronological.subList(bestStart, bestEnd + 1))));
+    }
+
+    /**
+     * A large drop: the swing itself and how far the rating climbed back within the same window afterwards
+     * ({@code rebound} is null when no later games exist). A fast rebound after a deep drop is typical for deranking.
+     */
+    record DropEpisode<T>(RatingSwing<T> swing, Integer rebound) {
+    }
+
+    /**
+     * Finds every non-overlapping drop of at least {@code minDrop} points inside the window, biggest first
+     * within each remaining stretch, returned oldest first.
+     *
+     * @param chronological oldest game first
+     */
+    static <T> List<DropEpisode<T>> dropEpisodes(List<RatingPoint<T>> chronological, int minDrop,
+                                                 int maxGames, Duration maxSpan) {
+        List<int[]> ranges = new ArrayList<>();
+        collectDrops(chronological, 0, chronological.size(), minDrop, maxGames, maxSpan, ranges);
+        ranges.sort(Comparator.comparingInt(r -> r[0]));
+        List<DropEpisode<T>> episodes = new ArrayList<>();
+        for (int[] range : ranges) {
+            RatingSwing<T> swing = new RatingSwing<>(List.copyOf(chronological.subList(range[0], range[1] + 1)));
+            Integer rebound = null;
+            RatingPoint<T> trough = chronological.get(range[1]);
+            for (int j = range[1] + 1; j < chronological.size() && j - range[1] <= maxGames; j++) {
+                RatingPoint<T> later = chronological.get(j);
+                if (maxSpan != null && trough.time() != null && later.time() != null
+                        && Duration.between(trough.time(), later.time()).compareTo(maxSpan) > 0) {
+                    break;
+                }
+                int climb = later.after() - trough.after();
+                rebound = rebound == null ? climb : Math.max(rebound, climb);
+            }
+            episodes.add(new DropEpisode<>(swing, rebound));
+        }
+        return episodes;
+    }
+
+    private static <T> void collectDrops(List<RatingPoint<T>> points, int from, int to, int minDrop, int maxGames,
+                                         Duration maxSpan, List<int[]> out) {
+        if (to - from < 1) return;
+        Optional<RatingSwing<T>> best = biggestSwing(points.subList(from, to), true, maxGames, maxSpan);
+        if (best.isEmpty() || -best.get().change() < minDrop) return;
+        int start = from + indexOf(points.subList(from, to), best.get().points().getFirst());
+        int end = start + best.get().points().size() - 1;
+        out.add(new int[]{start, end});
+        collectDrops(points, from, start, minDrop, maxGames, maxSpan, out);
+        collectDrops(points, end + 1, to, minDrop, maxGames, maxSpan, out);
+    }
+
+    private static <T> int indexOf(List<RatingPoint<T>> points, RatingPoint<T> point) {
+        for (int i = 0; i < points.size(); i++) {
+            if (points.get(i) == point) return i;
+        }
+        throw new IllegalStateException("swing point not in list");
+    }
+
+    /** One game of the analyzed player: their team and whether they won (null when unknown). */
+    record TargetGame<T>(T item, String gameId, Integer team, Boolean won) {
+    }
+
+    record Participant(String gameId, String playerId, String login, Integer team) {
+    }
+
+    static final class CoPlayer<T> {
+        final String playerId;
+        final String login;
+        final List<T> games = new ArrayList<>();
+        int asAlly;
+        int asOpponent;
+        int winsWithAlly;
+        int lossesWithAlly;
+        int winsAgainst;
+        int lossesAgainst;
+
+        CoPlayer(String playerId, String login) {
+            this.playerId = playerId;
+            this.login = login;
+        }
+
+        int gamesTogether() {
+            return games.size();
+        }
+    }
+
+    /**
+     * Counts how often each other player shared a game with the analyzed player, split into ally and
+     * opponent, with the analyzed player's result in those games. Sorted by games together, descending.
+     */
+    static <T> List<CoPlayer<T>> coPlayers(Collection<TargetGame<T>> targetGames, Collection<Participant> participants,
+                                           String targetPlayerId) {
+        Map<String, TargetGame<T>> byGameId = new LinkedHashMap<>();
+        for (TargetGame<T> game : targetGames) {
+            byGameId.put(game.gameId(), game);
+        }
+        Map<String, CoPlayer<T>> result = new LinkedHashMap<>();
+        for (Participant participant : participants) {
+            TargetGame<T> game = byGameId.get(participant.gameId());
+            if (game == null || participant.playerId() == null || participant.playerId().equals(targetPlayerId)) {
+                continue;
+            }
+            CoPlayer<T> coPlayer = result.computeIfAbsent(participant.playerId(),
+                    id -> new CoPlayer<>(id, participant.login()));
+            if (coPlayer.games.contains(game.item())) {
+                continue;
+            }
+            coPlayer.games.add(game.item());
+            boolean ally = game.team() != null && game.team() != NO_TEAM && Objects.equals(game.team(), participant.team());
+            if (ally) {
+                coPlayer.asAlly++;
+                if (Boolean.TRUE.equals(game.won())) coPlayer.winsWithAlly++;
+                if (Boolean.FALSE.equals(game.won())) coPlayer.lossesWithAlly++;
+            } else {
+                coPlayer.asOpponent++;
+                if (Boolean.TRUE.equals(game.won())) coPlayer.winsAgainst++;
+                if (Boolean.FALSE.equals(game.won())) coPlayer.lossesAgainst++;
+            }
+        }
+        List<CoPlayer<T>> sorted = new ArrayList<>(result.values());
+        sorted.sort(Comparator.<CoPlayer<T>>comparingInt(CoPlayer::gamesTogether).reversed()
+                .thenComparing(c -> c.login == null ? "" : c.login, String.CASE_INSENSITIVE_ORDER));
+        return sorted;
+    }
+}

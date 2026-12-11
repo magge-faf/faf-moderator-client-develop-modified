@@ -50,6 +50,22 @@ class UserServiceTest {
         verifyPages(2);
     }
 
+    @Test
+    void loadsGameParticipantsInBatchesWithoutDuplicates() {
+        GamePlayerStats participant = new GamePlayerStats();
+        when(api.getAll(eq(GamePlayerStats.class), any())).thenReturn(List.of(participant));
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < 120; i++) ids.add(String.valueOf(i));
+        ids.add("0");
+
+        List<Integer> processed = new ArrayList<>();
+        List<GamePlayerStats> participants = service.getGameParticipants(ids, processed::add);
+
+        assertEquals(3, participants.size());
+        assertEquals(List.of(50, 100, 120), processed);
+        verify(api, org.mockito.Mockito.times(3)).getAll(eq(GamePlayerStats.class), any());
+    }
+
     private void stubPage(int page, List<GamePlayerStats> games) {
         when(api.getPage(eq(GamePlayerStats.class), any(), eq(1000), eq(page), eq(Collections.emptyMap())))
                 .thenReturn(games);

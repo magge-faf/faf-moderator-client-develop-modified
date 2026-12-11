@@ -570,6 +570,20 @@ public class LocalPreferences {
         String daysToCheckRecentAccountsTextField = "1";
         String bulkSmurfLookupWorkerCountTextField = "4";
         String desyncCheckGamesCountField = "25";
+        String ratingCheckGamesCountField = "100";
+        int ratingSwingWindowSize = 20;
+        String ratingSwingWindowUnit = "games";
+        int dropFlagMinPoints = 150;
+        int dropFlagMaxGames = 40;
+        int dropFlagShortGameMinutes = 5;
+        double indicatorLossRatePct = 70;
+        int indicatorNetRatingMin = -200;
+        int indicatorLossStreakMin = 10;
+        int indicatorDropPerGame = 40;
+        double indicatorDropSharePct = 5;
+        double indicatorInvalidPct = 20;
+        double indicatorQuickLossPct = 20;
+        List<String> ratingChartHiddenLeaderboards = new ArrayList<>();
 
         // CheckBox
         boolean promptUserOnThresholdExceededSmurfVillageLookupCheckBox = true;

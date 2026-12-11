@@ -264,6 +264,26 @@ public class UserService {
         return games;
     }
 
+    /**
+     * Loads every player of the given games (player and game ids only), in batches to keep the filter URL short.
+     */
+    public List<GamePlayerStats> getGameParticipants(@NotNull Collection<String> gameIds, IntConsumer processedGamesConsumer) {
+        final int batchSize = 50;
+        List<String> ids = new ArrayList<>(new java.util.LinkedHashSet<>(gameIds));
+        List<GamePlayerStats> participants = new ArrayList<>();
+        for (int from = 0; from < ids.size(); from += batchSize) {
+            List<String> batch = ids.subList(from, Math.min(from + batchSize, ids.size()));
+            ElideNavigatorOnCollection<GamePlayerStats> route = ElideNavigator.of(GamePlayerStats.class)
+                    .collection()
+                    .addInclude("game")
+                    .addInclude("player")
+                    .setFilter(ElideNavigator.qBuilder().string("game.id").in(new ArrayList<>(batch)));
+            participants.addAll(fafApi.getAll(GamePlayerStats.class, route));
+            processedGamesConsumer.accept(from + batch.size());
+        }
+        return participants;
+    }
+
     private ElideNavigatorOnCollection<GamePlayerStats> playedGamesRoute(String userId, FeaturedModFX featuredModFX) {
         log.debug("Searching for games played by player id: {}", userId);
         ElideNavigatorOnCollection<GamePlayerStats> navigator = ElideNavigator.of(GamePlayerStats.class)
