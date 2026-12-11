@@ -23,6 +23,7 @@ build_verify/
 /data/
 /config/
 /replay/
+/backup/
 /logs/
 /client-prefs.json
 /client.log
