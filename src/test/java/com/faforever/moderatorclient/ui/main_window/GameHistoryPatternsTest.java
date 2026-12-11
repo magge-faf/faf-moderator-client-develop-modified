@@ -143,4 +143,46 @@ class GameHistoryPatternsTest {
         assertEquals(1, coPlayers.get(1).asAlly);
         assertEquals(1, coPlayers.get(1).lossesWithAlly);
     }
+    @Test
+    void linearSwingSearchMatchesThePairwiseScan() {
+        java.util.Random random = new java.util.Random(221);
+        for (int run = 0; run < 2_000; run++) {
+            int size = random.nextInt(40);
+            List<RatingPoint<String>> points = new ArrayList<>();
+            OffsetDateTime time = T0;
+            for (int i = 0; i < size; i++) {
+                // Coarse ratings and repeated timestamps exercise the tie and inclusive-boundary rules
+                time = time.plusHours(random.nextInt(3) * 12L);
+                points.add(new RatingPoint<>("g" + i, 1500 + 50 * random.nextInt(5), 1500 + 50 * random.nextInt(5), time));
+            }
+            int maxGames = random.nextBoolean() ? Integer.MAX_VALUE : 1 + random.nextInt(8);
+            Duration maxSpan = random.nextBoolean() ? null : Duration.ofHours(12L * random.nextInt(5));
+            for (boolean drop : new boolean[]{true, false}) {
+                assertEquals(pairwiseSwing(points, drop, maxGames, maxSpan),
+                        GameHistoryPatterns.biggestSwing(points, drop, maxGames, maxSpan).map(s -> s.points()),
+                        "run " + run + " drop=" + drop);
+            }
+        }
+    }
+
+    /** The original all-pairs scan, as the reference for start/end choice and tie order. */
+    private static java.util.Optional<List<RatingPoint<String>>> pairwiseSwing(List<RatingPoint<String>> points,
+                                                                               boolean drop, int maxGames, Duration maxSpan) {
+        int bestStart = -1, bestEnd = -1, bestChange = 0;
+        for (int i = 0; i < points.size(); i++) {
+            for (int j = i; j < points.size() && j - i < maxGames; j++) {
+                if (maxSpan != null && Duration.between(points.get(i).time(), points.get(j).time()).compareTo(maxSpan) > 0) {
+                    break;
+                }
+                int change = points.get(j).after() - points.get(i).before();
+                if (drop ? change < bestChange : change > bestChange) {
+                    bestChange = change;
+                    bestStart = i;
+                    bestEnd = j;
+                }
+            }
+        }
+        return bestStart < 0 ? java.util.Optional.empty()
+                : java.util.Optional.of(List.copyOf(points.subList(bestStart, bestEnd + 1)));
+    }
 }

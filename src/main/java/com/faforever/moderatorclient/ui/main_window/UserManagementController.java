@@ -1,6 +1,7 @@
 package com.faforever.moderatorclient.ui.main_window;
 
 import com.faforever.commons.api.dto.BanStatus;
+import com.faforever.commons.api.dto.GameOutcome;
 import com.faforever.commons.api.dto.GroupPermission;
 import com.faforever.commons.api.dto.Validity;
 import com.faforever.commons.api.update.AvatarAssignmentUpdate;
@@ -3056,8 +3057,11 @@ public class UserManagementController implements Controller<SplitPane> {
                     return new GameHistory(gamePlayerStatsMapper.map(games), days, total);
                 })
                 .whenComplete((history, error) -> Platform.runLater(() -> {
-                    if (replacing == null && (selectedPlayers.size() != 1 || selectedPlayers.getFirst() != player
-                            || !Objects.equals(featuredModFilterChoiceBox.getValue(), featuredMod))) {
+                    // A reload keeps its dialog's player; a first load only opens for the player still selected
+                    java.util.function.BooleanSupplier selectionChanged = () -> replacing == null
+                            && (selectedPlayers.size() != 1 || selectedPlayers.getFirst() != player
+                            || !Objects.equals(featuredModFilterChoiceBox.getValue(), featuredMod));
+                    if (selectionChanged.getAsBoolean()) {
                         clearGameAnalysisLoading();
                         return;
                     }
@@ -3068,23 +3072,32 @@ public class UserManagementController implements Controller<SplitPane> {
                         showRatingCheckAlert(Alert.AlertType.ERROR, "Could not load game history. Try again.");
                     } else if (games.isEmpty()) {
                         clearGameAnalysisLoading();
-                        showRatingCheckAlert(Alert.AlertType.WARNING, "No games found for the selected player and filter.");
+                        long total = history.total().orElse(0);
+                        if (history.days() != null && total > 0) {
+                            offerFullHistory(player, featuredMod, history.days(), total);
+                        } else {
+                            showRatingCheckAlert(Alert.AlertType.WARNING, "No games found for the selected player and filter.");
+                        }
                     } else {
                         // Building the dialog blocks the FX thread for large histories; let the status render first
                         setGameAnalysisLoading(String.format("Building analysis for %,d games...", games.size()));
                         PauseTransition renderStatus = new PauseTransition(javafx.util.Duration.millis(120));
                         renderStatus.setOnFinished(e -> {
+                            if (selectionChanged.getAsBoolean()) {
+                                clearGameAnalysisLoading();
+                                return;
+                            }
                             long started = System.nanoTime();
-                            Dialog<ButtonType> opened = null;
+                            Dialog<ButtonType> opened;
                             try {
                                 opened = showGameAnalysis(player, featuredMod, games, history.days(), history.total());
                                 if (replacing != null) replacing.close();
                             } finally {
                                 // Closing the owned status window activates the main window; raise the analysis after it
                                 clearGameAnalysisLoading();
-                                log.debug("Game analysis for {} games built in {} ms", games.size(),
-                                        (System.nanoTime() - started) / 1_000_000);
                             }
+                            log.debug("Game analysis for {} games built in {} ms", games.size(),
+                                    (System.nanoTime() - started) / 1_000_000);
                             if (opened.getDialogPane().getScene().getWindow() instanceof Stage analysisStage) {
                                 Platform.runLater(() -> {
                                     analysisStage.toFront();
@@ -3095,6 +3108,19 @@ public class UserManagementController implements Controller<SplitPane> {
                         renderStatus.play();
                     }
                 }));
+    }
+
+    /** The day range has no games but older ones exist: offer the full history instead of a dead end. */
+    private void offerFullHistory(PlayerFX player, FeaturedModFX featuredMod, int days, long total) {
+        ButtonType loadAll = new ButtonType(String.format("Load all %,d games", total), ButtonBar.ButtonData.OK_DONE);
+        Alert alert = new Alert(Alert.AlertType.INFORMATION, String.format(
+                "No games in the last %,d days. The player has %,d older games with this filter.", days, total),
+                loadAll, ButtonType.CANCEL);
+        alert.setTitle("Game Analysis");
+        applyDialogStylesheet(alert);
+        if (alert.showAndWait().orElse(ButtonType.CANCEL) == loadAll) {
+            loadGameAnalysis(player, featuredMod, null, null);
+        }
     }
 
     private Stage gameAnalysisStatusStage;
@@ -3242,10 +3268,23 @@ public class UserManagementController implements Controller<SplitPane> {
         Label indicatorGamesHint = new Label();
 
         // Recomputes the analysis text from the current spinner values and updates textArea
+        // Validity does not need rating data, so these lists exist even without rated games
+        List<GamePlayerStatsFX> invalidGames = games.stream()
+                .filter(g -> g.getGame() != null && RESULT_INVALIDITY.contains(g.getGame().getValidity()))
+                .toList();
+        List<GamePlayerStatsFX> setupInvalidGames = games.stream()
+                .filter(g -> g.getGame() != null && g.getGame().getValidity() != null
+                        && g.getGame().getValidity() != Validity.VALID
+                        && !RESULT_INVALIDITY.contains(g.getGame().getValidity()))
+                .toList();
         Runnable runAnalysis = () -> {
             indicatorGames.clear();
             if (ratedGames.isEmpty()) {
-                textArea.setText("No rating journal data available for the selected games.");
+                textArea.setText(String.format("No rating journal data available for the selected games.%n%n"
+                                + "Result-invalid games: %d of %d | Setup-invalid games: %d",
+                        invalidGames.size(), games.size(), setupInvalidGames.size()));
+                putIndicatorGames(indicatorGames, false, "Result-invalid games", invalidGames);
+                putIndicatorGames(indicatorGames, false, "Setup-invalid games", setupInvalidGames);
                 refreshIndicatorGames(indicatorChoice, indicatorGames, indicatorGamesTable);
                 return;
             }
@@ -3323,14 +3362,6 @@ public class UserManagementController implements Controller<SplitPane> {
 
             // Check 5: Invalid games. Only results that can hide throwing count; lobby setup (AI, cheats/sandbox,
             // mods, maps, uneven/FFA/coop, restrictions) makes games unranked without being abuse.
-            List<GamePlayerStatsFX> invalidGames = games.stream()
-                    .filter(g -> g.getGame() != null && RESULT_INVALIDITY.contains(g.getGame().getValidity()))
-                    .toList();
-            List<GamePlayerStatsFX> setupInvalidGames = games.stream()
-                    .filter(g -> g.getGame() != null && g.getGame().getValidity() != null
-                            && g.getGame().getValidity() != Validity.VALID
-                            && !RESULT_INVALIDITY.contains(g.getGame().getValidity()))
-                    .toList();
             long invalidCount = invalidGames.size();
             double invalidRate = (double) invalidCount / games.size() * 100.0;
             boolean invalidFlag = invalidRate > invalidPct;
@@ -3535,8 +3566,15 @@ public class UserManagementController implements Controller<SplitPane> {
         Button clearSelectionButton = new Button("Clear Selection");
         clearSelectionButton.disableProperty().bind(chartSelection.selectedGameCountProperty().isEqualTo(0));
         clearSelectionButton.setOnAction(e -> chartSelection.clear());
+        AtomicReference<List<GamePlayerStatsFX>> chartPublished = new AtomicReference<>(List.of());
         chartSelection.selectedGameCountProperty().addListener((obs, o, n) -> {
-            if (n.intValue() > 0) selectedGames.set(chartSelection.selectedGames());
+            if (n.intValue() > 0) {
+                chartPublished.set(chartSelection.selectedGames());
+                selectedGames.set(chartPublished.get());
+            } else if (selectedGames.get() == chartPublished.get()) {
+                // Only withdraw the chart's own selection, not a newer one from a game list
+                selectedGames.set(List.of());
+            }
         });
         chart.setOnContextMenuRequested(e -> ratingChartSelectionMenu(chartSelection).show(chart, e.getScreenX(), e.getScreenY()));
 
@@ -3608,11 +3646,13 @@ public class UserManagementController implements Controller<SplitPane> {
                 // Shift+drag adds every point inside the box to the selection instead of zooming
                 javafx.geometry.Bounds box = new javafx.geometry.BoundingBox(
                         selectionRect.getX(), selectionRect.getY(), w, h);
+                List<javafx.scene.Node> inBox = new ArrayList<>();
                 chartSelection.points().keySet().forEach(node -> {
                     if (!node.isVisible() || node.getScene() == null) return;
                     javafx.geometry.Bounds b = chart.sceneToLocal(node.localToScene(node.getBoundsInLocal()));
-                    if (box.contains(b.getCenterX(), b.getCenterY())) chartSelection.setSelected(node, true);
+                    if (box.contains(b.getCenterX(), b.getCenterY())) inBox.add(node);
                 });
+                chartSelection.select(inBox);
                 return;
             }
             // Convert chart-local pixel coords to data values via axis coordinate transforms
@@ -3695,10 +3735,11 @@ public class UserManagementController implements Controller<SplitPane> {
         java.util.function.Consumer<List<GamePlayerStatsFX>> showOnChart = chosenGames -> {
             Set<GamePlayerStatsFX> wanted = Collections.newSetFromMap(new IdentityHashMap<>());
             wanted.addAll(chosenGames);
-            chartSelection.clear();
+            List<javafx.scene.Node> nodes = new ArrayList<>();
             chartSelection.points().forEach((node, point) -> {
-                if (!point.afterGame() && wanted.contains(point.stats())) chartSelection.setSelected(node, true);
+                if (!point.afterGame() && wanted.contains(point.stats())) nodes.add(node);
             });
+            chartSelection.replaceWith(nodes);
             tabPane.getSelectionModel().select(chartTab);
         };
         Tab dropFlagsTab = new Tab("Drop Flags", buildDropFlagsTab(games, runAnalysis, showOnChart,
@@ -3860,13 +3901,19 @@ public class UserManagementController implements Controller<SplitPane> {
             ZoneId zone = ZoneId.systemDefault();
             long from = fromPicker.getValue().atStartOfDay(zone).toEpochSecond();
             long to = toPicker.getValue().plusDays(1).atStartOfDay(zone).toEpochSecond();
-            if (to > from) showRange(from, to, true);
+            if (to > from && from < fullMax && to > fullMin) {
+                showRange(from, to, true);
+            } else {
+                // No overlap with the loaded history: put the pickers back on the shown range
+                showRange((long) xAxis.getLowerBound(), (long) xAxis.getUpperBound(), false);
+            }
         }
 
         /** Shows [from, to]; {@code fitY} false keeps the rating range the caller sets (drag zoom). */
         void showRange(long from, long to, boolean fitY) {
-            from = Math.max(fullMin, from);
+            from = Math.min(Math.max(fullMin, from), fullMax);
             to = Math.min(fullMax, Math.max(to, from + 3600));
+            if (to - from < 3600) from = Math.max(fullMin, to - 3600);
             long width = to - from;
             xAxis.setLowerBound(from);
             xAxis.setUpperBound(to);
@@ -3892,18 +3939,24 @@ public class UserManagementController implements Controller<SplitPane> {
         private void updateWindowCount() {
             double lower = xAxis.getLowerBound();
             double upper = xAxis.getUpperBound();
-            int inWindow = 0;
-            int onChart = 0;
+            // A game rated on several shown leaderboards has a point on each; count it once
+            Set<Object> inWindow = new HashSet<>();
+            Set<Object> onChart = new HashSet<>();
             for (XYChart.Series<Number, Number> series : chart.getData()) {
                 if (series.getNode() != null && !series.getNode().isVisible()) continue;
                 for (XYChart.Data<Number, Number> data : series.getData()) {
-                    if (data.getExtraValue() instanceof RatingChartPoint point && point.afterGame()) continue;
-                    onChart++;
+                    Object game = data;
+                    if (data.getExtraValue() instanceof RatingChartPoint point) {
+                        if (point.afterGame()) continue;
+                        String gameId = gameIdOf(point);
+                        game = gameId != null ? gameId : point.stats();
+                    }
+                    onChart.add(game);
                     double x = data.getXValue().doubleValue();
-                    if (x >= lower && x <= upper) inWindow++;
+                    if (x >= lower && x <= upper) inWindow.add(game);
                 }
             }
-            windowCount.setText(String.format("%,d of %,d games in view", inWindow, onChart));
+            windowCount.setText(String.format("%,d of %,d games in view", inWindow.size(), onChart.size()));
         }
 
         /** Fits the rating axis to the visible leaderboards' points inside the time window. */
@@ -4008,9 +4061,10 @@ public class UserManagementController implements Controller<SplitPane> {
         WritableImage image = pane.snapshot(params, null);
         ClipboardContent content = new ClipboardContent();
         content.putImage(image);
-        Clipboard.getSystemClipboard().setContent(content);
+        boolean copied = Clipboard.getSystemClipboard().setContent(content);
+        if (!copied) log.warn("Clipboard did not accept the analysis screenshot");
 
-        feedbackButton.setText("Copied");
+        feedbackButton.setText(copied ? "Copied" : "Copy failed");
         Timeline restore = new Timeline(new KeyFrame(javafx.util.Duration.seconds(1.5),
                 e -> feedbackButton.setText(label)));
         restore.play();
@@ -4048,14 +4102,40 @@ public class UserManagementController implements Controller<SplitPane> {
         }
 
         void setSelected(javafx.scene.Node node, boolean select) {
-            if (!points.containsKey(node) || (select ? !selected.add(node) : !selected.remove(node))) return;
-            if (select) node.getStyleClass().add(SELECTED_CLASS);
-            else node.getStyleClass().remove(SELECTED_CLASS);
-            selectedGameCount.set(selectedGameIds().size());
+            if (mark(node, select)) publishCount();
+        }
+
+        /** Adds the nodes and publishes the new count once. */
+        void select(Collection<javafx.scene.Node> nodes) {
+            boolean changed = false;
+            for (javafx.scene.Node node : nodes) changed |= mark(node, true);
+            if (changed) publishCount();
+        }
+
+        /** Selects exactly the nodes and publishes the new count once. */
+        void replaceWith(Collection<javafx.scene.Node> nodes) {
+            Set<javafx.scene.Node> wanted = new HashSet<>(nodes);
+            boolean changed = false;
+            for (javafx.scene.Node node : new ArrayList<>(selected)) {
+                if (!wanted.contains(node)) changed |= mark(node, false);
+            }
+            for (javafx.scene.Node node : nodes) changed |= mark(node, true);
+            if (changed) publishCount();
         }
 
         void clear() {
-            new ArrayList<>(selected).forEach(node -> setSelected(node, false));
+            replaceWith(List.of());
+        }
+
+        private boolean mark(javafx.scene.Node node, boolean select) {
+            if (!points.containsKey(node) || (select ? !selected.add(node) : !selected.remove(node))) return false;
+            if (select) node.getStyleClass().add(SELECTED_CLASS);
+            else node.getStyleClass().remove(SELECTED_CLASS);
+            return true;
+        }
+
+        private void publishCount() {
+            selectedGameCount.set(selectedGameIds().size());
         }
 
         /** Distinct game ids of the selected points, oldest game first. */
@@ -4192,6 +4272,9 @@ public class UserManagementController implements Controller<SplitPane> {
                         .add(new GameHistoryPatterns.RatingPoint<>(g, before, after, gameTime(g)));
             }
         }
+        // Swing windows are measured on gameTime (score time), so order by it too; the sort is stable on ties
+        byLeaderboard.values().forEach(points -> points.sort(Comparator.comparing(
+                GameHistoryPatterns.RatingPoint::time, Comparator.nullsFirst(Comparator.naturalOrder()))));
         return byLeaderboard;
     }
 
@@ -4679,8 +4762,8 @@ public class UserManagementController implements Controller<SplitPane> {
                         List<GameHistoryPatterns.TargetGame<GamePlayerStatsFX>> targetGames = withId.stream()
                                 .map(g -> new GameHistoryPatterns.TargetGame<>(g, g.getGame().getId(),
                                         g.getTeam() == null ? null : g.getTeam().intValue(),
-                                        g.getRatingChange() == null || g.getRatingChange().intValue() == 0 ? null
-                                                : g.getRatingChange().intValue() > 0))
+                                        g.getResult() == GameOutcome.VICTORY ? Boolean.TRUE
+                                                : g.getResult() == GameOutcome.DEFEAT ? Boolean.FALSE : null))
                                 .toList();
                         List<GameHistoryPatterns.Participant> participants = withId.stream()
                                 .flatMap(g -> participantCache.getOrDefault(g.getGame().getId(), List.of()).stream())
@@ -4701,6 +4784,11 @@ public class UserManagementController implements Controller<SplitPane> {
         VBox.setVgrow(coTable, javafx.scene.layout.Priority.ALWAYS);
         VBox.setVgrow(sharedGames, javafx.scene.layout.Priority.ALWAYS);
         return new CoPlayerView(content, scopeName -> {
+            // The running load's result would land under the new scope's name
+            if (loading.get()) {
+                status.setText("Co-players are still loading for " + scope.getValue() + ". Try again when done.");
+                return;
+            }
             scope.setValue(scopeName);
             analyze.run();
         });

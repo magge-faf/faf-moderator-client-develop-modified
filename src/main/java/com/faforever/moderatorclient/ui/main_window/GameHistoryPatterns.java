@@ -79,29 +79,51 @@ final class GameHistoryPatterns {
      */
     static <T> Optional<RatingSwing<T>> biggestSwing(List<RatingPoint<T>> chronological, boolean drop,
                                                      int maxGames, Duration maxSpan) {
+        // One pass over the end game j. The window's start candidates i sit in a deque ordered by index whose
+        // "before" ratings never rise (drop) or never fall (rise), so its head is the earliest best start.
+        if (maxGames < 1) {
+            return Optional.empty();
+        }
         int bestStart = -1;
         int bestEnd = -1;
         int bestChange = 0;
-        for (int i = 0; i < chronological.size(); i++) {
-            RatingPoint<T> start = chronological.get(i);
-            for (int j = i; j < chronological.size() && j - i < maxGames; j++) {
-                RatingPoint<T> end = chronological.get(j);
-                if (maxSpan != null && start.time() != null && end.time() != null
-                        && Duration.between(start.time(), end.time()).compareTo(maxSpan) > 0) {
-                    break;
-                }
-                int change = end.after() - start.before();
-                if (drop ? change < bestChange : change > bestChange) {
-                    bestChange = change;
-                    bestStart = i;
-                    bestEnd = j;
-                }
+        int[] window = new int[chronological.size()];
+        int head = 0;
+        int tail = 0;
+        int lo = 0;
+        for (int j = 0; j < chronological.size(); j++) {
+            int before = chronological.get(j).before();
+            while (tail > head && (drop ? chronological.get(window[tail - 1]).before() < before
+                    : chronological.get(window[tail - 1]).before() > before)) {
+                tail--;
+            }
+            window[tail++] = j;
+            RatingPoint<T> end = chronological.get(j);
+            while (lo < j && (j - lo >= maxGames || exceedsSpan(chronological.get(lo), end, maxSpan))) {
+                lo++;
+            }
+            while (window[head] < lo) {
+                head++;
+            }
+            int i = window[head];
+            int change = end.after() - chronological.get(i).before();
+            // Ties keep the earliest start, as a scan over start games first would
+            if (drop ? change < bestChange || (change == bestChange && change < 0 && i < bestStart)
+                    : change > bestChange || (change == bestChange && change > 0 && i < bestStart)) {
+                bestChange = change;
+                bestStart = i;
+                bestEnd = j;
             }
         }
         if (bestStart < 0) {
             return Optional.empty();
         }
         return Optional.of(new RatingSwing<>(List.copyOf(chronological.subList(bestStart, bestEnd + 1))));
+    }
+
+    private static boolean exceedsSpan(RatingPoint<?> start, RatingPoint<?> end, Duration maxSpan) {
+        return maxSpan != null && start.time() != null && end.time() != null
+                && Duration.between(start.time(), end.time()).compareTo(maxSpan) > 0;
     }
 
     /**
@@ -143,14 +165,20 @@ final class GameHistoryPatterns {
 
     private static <T> void collectDrops(List<RatingPoint<T>> points, int from, int to, int minDrop, int maxGames,
                                          Duration maxSpan, List<int[]> out) {
-        if (to - from < 1) return;
-        Optional<RatingSwing<T>> best = biggestSwing(points.subList(from, to), true, maxGames, maxSpan);
-        if (best.isEmpty() || -best.get().change() < minDrop) return;
-        int start = from + indexOf(points.subList(from, to), best.get().points().getFirst());
-        int end = start + best.get().points().size() - 1;
-        out.add(new int[]{start, end});
-        collectDrops(points, from, start, minDrop, maxGames, maxSpan, out);
-        collectDrops(points, end + 1, to, minDrop, maxGames, maxSpan, out);
+        java.util.ArrayDeque<int[]> pending = new java.util.ArrayDeque<>();
+        pending.push(new int[]{from, to});
+        while (!pending.isEmpty()) {
+            int[] range = pending.pop();
+            if (range[1] - range[0] < 1) continue;
+            List<RatingPoint<T>> stretch = points.subList(range[0], range[1]);
+            Optional<RatingSwing<T>> best = biggestSwing(stretch, true, maxGames, maxSpan);
+            if (best.isEmpty() || -best.get().change() < minDrop) continue;
+            int start = range[0] + indexOf(stretch, best.get().points().getFirst());
+            int end = start + best.get().points().size() - 1;
+            out.add(new int[]{start, end});
+            pending.push(new int[]{end + 1, range[1]});
+            pending.push(new int[]{range[0], start});
+        }
     }
 
     private static <T> int indexOf(List<RatingPoint<T>> points, RatingPoint<T> point) {

@@ -461,8 +461,14 @@ public class FafApiCommunicationService {
         headers.setAccept(List.of(MediaType.parseMediaType("application/vnd.api+json")));
         ResponseEntity<String> response = restTemplate.exchange(route, HttpMethod.GET, new HttpEntity<>(headers),
                 String.class, Collections.emptyMap());
-        com.fasterxml.jackson.databind.JsonNode total = new com.fasterxml.jackson.databind.ObjectMapper()
-                .readTree(response.getBody()).path("meta").path("page").path("totalRecords");
+        com.fasterxml.jackson.databind.JsonNode total;
+        try {
+            total = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(response.getBody()).path("meta").path("page").path("totalRecords");
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            log.warn("Could not parse API count response for route '{}'", route, e);
+            return OptionalLong.empty();
+        }
         return total.isNumber() ? OptionalLong.of(total.asLong()) : OptionalLong.empty();
     }
 

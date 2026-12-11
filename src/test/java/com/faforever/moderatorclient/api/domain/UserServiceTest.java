@@ -79,7 +79,41 @@ class UserServiceTest {
 
         assertEquals(3, participants.size());
         assertEquals(List.of(50, 100, 120), processed);
-        verify(api, org.mockito.Mockito.times(3)).getAll(eq(GamePlayerStats.class), any());
+        var routes = org.mockito.ArgumentCaptor.forClass(com.faforever.commons.api.elide.ElideNavigatorOnCollection.class);
+        verify(api, org.mockito.Mockito.times(3)).getAll(eq(GamePlayerStats.class), routes.capture());
+        int[][] expectedBatches = {{0, 49}, {50, 99}, {100, 119}};
+        for (int batch = 0; batch < 3; batch++) {
+            String url = java.net.URLDecoder.decode(routes.getAllValues().get(batch).build(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            java.util.Set<String> queried = new java.util.HashSet<>();
+            java.util.regex.Matcher id = java.util.regex.Pattern.compile("\\d+").matcher(
+                    url.substring(url.indexOf("game.id=in=(") + "game.id=in=(".length(), url.indexOf(')', url.indexOf("game.id=in=("))));
+            while (id.find()) queried.add(id.group());
+            java.util.Set<String> expected = new java.util.HashSet<>();
+            for (int i = expectedBatches[batch][0]; i <= expectedBatches[batch][1]; i++) expected.add(String.valueOf(i));
+            assertEquals(expected, queried, url);
+        }
+    }
+
+    @Test
+    void skipsAGameThatAPageShiftRepeats() {
+        // A newly scored game pushes the last row of page 1 onto page 2 between the two requests
+        List<GamePlayerStats> firstPage = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) firstPage.add(game(String.valueOf(5000 - i)));
+        stubPage(1, firstPage);
+        stubPage(2, List.of(game("4001"), game("4000")));
+
+        List<GamePlayerStats> games = service.getRecentPlayedGames("42", null, Integer.MAX_VALUE, loaded -> { });
+
+        assertEquals(1001, games.size());
+        assertEquals(1001, games.stream().map(GamePlayerStats::getId).distinct().count());
+        assertEquals("4000", games.getLast().getId());
+    }
+
+    private static GamePlayerStats game(String id) {
+        GamePlayerStats stats = new GamePlayerStats();
+        stats.setId(id);
+        return stats;
     }
 
     private void stubPage(int page, List<GamePlayerStats> games) {

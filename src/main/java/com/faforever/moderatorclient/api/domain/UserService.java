@@ -256,10 +256,17 @@ public class UserService {
         ElideNavigatorOnCollection<GamePlayerStats> route = playedGamesRoute(userId, featuredMod, since)
                 .addSortingRule("id", false);
         List<GamePlayerStats> games = new ArrayList<>();
+        // A game scored between page requests shifts later rows onto the next page; skip rows already loaded
+        java.util.Set<String> loadedIds = new java.util.HashSet<>();
         for (int page = 1; games.size() < limit; page++) {
             List<GamePlayerStats> results = fafApi.getPage(GamePlayerStats.class, route, pageSize, page, Collections.emptyMap());
-            int count = Math.min(results.size(), limit - games.size());
-            games.addAll(results.subList(0, count));
+            int count = 0;
+            for (GamePlayerStats result : results) {
+                if (games.size() >= limit) break;
+                if (result.getId() != null && !loadedIds.add(result.getId())) continue;
+                games.add(result);
+                count++;
+            }
             if (count > 0) {
                 loadedCountConsumer.accept(games.size());
             }
