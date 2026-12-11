@@ -570,7 +570,7 @@ public class LocalPreferences {
         String daysToCheckRecentAccountsTextField = "1";
         String bulkSmurfLookupWorkerCountTextField = "4";
         String desyncCheckGamesCountField = "25";
-        String ratingCheckGamesCountField = "100";
+        String ratingCheckGamesCountField = "";
         int ratingSwingWindowSize = 20;
         String ratingSwingWindowUnit = "games";
         int dropFlagMinPoints = 150;

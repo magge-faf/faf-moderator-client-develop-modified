@@ -255,7 +255,7 @@
                     <ChoiceBox fx:id="featuredModFilterChoiceBox" minWidth="150.0"/>
                     <Separator orientation="VERTICAL"/>
                     <Label text="Games to analyze"/>
-                    <TextField fx:id="ratingCheckGamesCountField" accessibleText="Games to analyze" prefWidth="75" text="100" promptText="All games">
+                    <TextField fx:id="ratingCheckGamesCountField" accessibleText="Games to analyze" prefWidth="75" promptText="All games">
                         <tooltip>
                             <Tooltip text="Number of recent games to use for rating history and indicators. Leave blank for all games."/>
                         </tooltip>

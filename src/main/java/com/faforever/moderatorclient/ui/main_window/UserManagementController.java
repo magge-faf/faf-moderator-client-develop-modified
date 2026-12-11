@@ -24,7 +24,9 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
+import javafx.animation.PauseTransition;
 import javafx.animation.Timeline;
+import javafx.scene.Cursor;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
 import javafx.beans.property.BooleanProperty;
@@ -575,6 +577,13 @@ public class UserManagementController implements Controller<SplitPane> {
     private void setupTableViews() {
         ViewHelper.buildUserTableView(platformService, userSearchTableView, users, null,
                 playerFX -> ViewHelper.loadForceRenameDialog(uiService, playerFX), true, communicationService, userService, uiService, searchHighlightTerm);
+        // Same action as the button in Last Games: uses its featured mod filter and game count
+        MenuItem openGameAnalysisMenuItem = new MenuItem("Open Game Analysis");
+        openGameAnalysisMenuItem.disableProperty().bind(Bindings.or(
+                Bindings.size(userSearchTableView.getSelectionModel().getSelectedItems()).isNotEqualTo(1),
+                openGameAnalysisButton.disableProperty()));
+        openGameAnalysisMenuItem.setOnAction(event -> onOpenGameAnalysis());
+        userSearchTableView.getContextMenu().getItems().addFirst(openGameAnalysisMenuItem);
         ViewHelper.buildNotesTableView(userNoteTableView, userNotes, false);
         ViewHelper.buildNameHistoryTableView(userNameHistoryTableView, nameRecords);
         ViewHelper.buildBanTableView(userBansTableView, bans, false, localPreferences, userService, uiService);
@@ -3014,33 +3023,60 @@ public class UserManagementController implements Controller<SplitPane> {
         }
 
         openGameAnalysisButton.setDisable(true);
-        gameAnalysisLoadingLabel.setText("Loading game history...");
-        gameAnalysisLoading.setManaged(true);
-        gameAnalysisLoading.setVisible(true);
+        // Started from the user table's context menu the progress row may be on a hidden tab
+        if (userDetailsTabPane.getTabs().contains(lastGamesTab)) {
+            userDetailsTabPane.getSelectionModel().select(lastGamesTab);
+        }
+        setGameAnalysisLoading("Loading game history for " + player.getLogin() + "...");
         CompletableFuture.supplyAsync(() -> {
                     var games = userService.getRecentPlayedGames(player.getId(), featuredMod, limit,
                             loaded -> Platform.runLater(() -> gameAnalysisLoadingLabel.setText(
                                     formatGameHistoryProgress(loaded, limit))));
-                    Platform.runLater(() -> gameAnalysisLoadingLabel.setText("Preparing game analysis..."));
+                    Platform.runLater(() -> gameAnalysisLoadingLabel.setText(
+                            String.format("Preparing %,d games...", games.size())));
                     return gamePlayerStatsMapper.map(games);
                 })
                 .whenComplete((games, error) -> Platform.runLater(() -> {
-                    gameAnalysisLoading.setVisible(false);
-                    gameAnalysisLoading.setManaged(false);
-                    openGameAnalysisButton.setDisable(false);
                     if (selectedPlayers.size() != 1 || selectedPlayers.getFirst() != player
                             || !Objects.equals(featuredModFilterChoiceBox.getValue(), featuredMod)) {
+                        clearGameAnalysisLoading();
                         return;
                     }
                     if (error != null) {
+                        clearGameAnalysisLoading();
                         log.warn("Could not load game history for rating check of player {}", player.getId(), error);
                         showRatingCheckAlert(Alert.AlertType.ERROR, "Could not load game history. Try again.");
                     } else if (games.isEmpty()) {
+                        clearGameAnalysisLoading();
                         showRatingCheckAlert(Alert.AlertType.WARNING, "No games found for the selected player and filter.");
                     } else {
-                        showGameAnalysis(player, featuredMod, games);
+                        // Building the dialog blocks the FX thread for large histories; let the status render first
+                        setGameAnalysisLoading(String.format("Building analysis for %,d games...", games.size()));
+                        PauseTransition renderStatus = new PauseTransition(javafx.util.Duration.millis(50));
+                        renderStatus.setOnFinished(e -> {
+                            try {
+                                showGameAnalysis(player, featuredMod, games);
+                            } finally {
+                                clearGameAnalysisLoading();
+                            }
+                        });
+                        renderStatus.play();
                     }
                 }));
+    }
+
+    private void setGameAnalysisLoading(String status) {
+        gameAnalysisLoadingLabel.setText(status);
+        gameAnalysisLoading.setManaged(true);
+        gameAnalysisLoading.setVisible(true);
+        if (userSearchTableView.getScene() != null) userSearchTableView.getScene().setCursor(Cursor.WAIT);
+    }
+
+    private void clearGameAnalysisLoading() {
+        gameAnalysisLoading.setVisible(false);
+        gameAnalysisLoading.setManaged(false);
+        openGameAnalysisButton.setDisable(false);
+        if (userSearchTableView.getScene() != null) userSearchTableView.getScene().setCursor(Cursor.DEFAULT);
     }
 
     private static String formatGameHistoryProgress(int loaded, int limit) {
