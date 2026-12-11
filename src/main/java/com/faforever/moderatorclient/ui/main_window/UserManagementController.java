@@ -1,6 +1,7 @@
 package com.faforever.moderatorclient.ui.main_window;
 
 import com.faforever.commons.api.dto.BanStatus;
+import com.faforever.commons.api.dto.GameOutcome;
 import com.faforever.commons.api.dto.GroupPermission;
 import com.faforever.commons.api.dto.Validity;
 import com.faforever.commons.api.update.AvatarAssignmentUpdate;
@@ -9,6 +10,7 @@ import javafx.scene.chart.NumberAxis;
 import javafx.scene.chart.XYChart;
 import com.faforever.commons.replay.ReplayDataParser;
 import com.faforever.commons.replay.body.Event;
+import com.faforever.moderatorclient.replay.ReplayLauncher;
 import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.api.FafApiCommunicationService;
 import com.faforever.moderatorclient.api.domain.AvatarService;
@@ -23,10 +25,16 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
+import javafx.animation.PauseTransition;
 import javafx.animation.Timeline;
+import javafx.scene.Cursor;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.IntegerProperty;
 import javafx.beans.property.ObjectProperty;
+import javafx.beans.property.SimpleBooleanProperty;
+import javafx.beans.property.SimpleIntegerProperty;
 import javafx.beans.property.SimpleObjectProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
@@ -152,6 +160,9 @@ public class UserManagementController implements Controller<SplitPane> {
     public Text statusTextRecentAccountsForSmurfs;
     @FXML
     public Button checkSharedGamesButton;
+    public Button openGameAnalysisButton;
+    public HBox gameAnalysisLoading;
+    public Label gameAnalysisLoadingLabel;
     public Button removeNoteButton;
     @FXML
     public TextField
@@ -159,11 +170,7 @@ public class UserManagementController implements Controller<SplitPane> {
             statusTextFieldProcessingItem,
             playerIDField1SharedGamesTextfield,
             playerIDField2SharedGamesTextfield,
-            ratingCheckGamesCountField,
-            desyncCheckGamesCountField;
-
-    @FXML
-    public CheckBox checkReplayDesyncsCheckBox;
+            ratingCheckDaysField;
 
     @FXML
     public CheckBox
@@ -201,6 +208,7 @@ public class UserManagementController implements Controller<SplitPane> {
     private final PermissionService permissionService;
     private final GamePlayerStatsMapper gamePlayerStatsMapper;
     private final ReplayStorageService replayStorageService;
+    private final ReplayLauncher replayLauncher;
     private final ObjectMapper objectMapper;
 
     private final ObservableList<PlayerFX> users = FXCollections.observableArrayList();
@@ -570,6 +578,13 @@ public class UserManagementController implements Controller<SplitPane> {
     private void setupTableViews() {
         ViewHelper.buildUserTableView(platformService, userSearchTableView, users, null,
                 playerFX -> ViewHelper.loadForceRenameDialog(uiService, playerFX), true, communicationService, userService, uiService, searchHighlightTerm);
+        // Same action as the button in Last Games: uses its featured mod filter and game count
+        MenuItem openGameAnalysisMenuItem = new MenuItem("Open Game Analysis");
+        openGameAnalysisMenuItem.disableProperty().bind(Bindings.or(
+                Bindings.size(userSearchTableView.getSelectionModel().getSelectedItems()).isNotEqualTo(1),
+                openGameAnalysisButton.disableProperty()));
+        openGameAnalysisMenuItem.setOnAction(event -> onOpenGameAnalysis());
+        userSearchTableView.getContextMenu().getItems().addFirst(openGameAnalysisMenuItem);
         ViewHelper.buildNotesTableView(userNoteTableView, userNotes, false);
         ViewHelper.buildNameHistoryTableView(userNameHistoryTableView, nameRecords);
         ViewHelper.buildBanTableView(userBansTableView, bans, false, localPreferences, userService, uiService);
@@ -1177,13 +1192,13 @@ public class UserManagementController implements Controller<SplitPane> {
                 playerID1 = selectedItems.get(0).getId();
                 playerID2 = selectedItems.get(1).getId();
             } else {
-                checkSharedGamesButton.setText("Check - Please select exactly two users or provide two player IDs.");
+                showSharedGamesInputWarning("Select two players or enter two player IDs.");
                 return;
             }
         }
 
         if (!isValidPlayerId(playerID1) || !isValidPlayerId(playerID2)) {
-            checkSharedGamesButton.setText("Check - Invalid player IDs provided.");
+            showSharedGamesInputWarning("Enter valid player IDs.");
             return;
         }
 
@@ -1267,6 +1282,13 @@ public class UserManagementController implements Controller<SplitPane> {
         new Thread(task).start();
     }
 
+
+    private void showSharedGamesInputWarning(String message) {
+        Alert alert = new Alert(Alert.AlertType.WARNING, message, ButtonType.OK);
+        alert.setTitle("Find Shared Games");
+        applyDialogStylesheet(alert);
+        alert.showAndWait();
+    }
 
     public void addListeners() {
         minimizeSearchHistoryButton.setOnAction(event -> {
@@ -2986,27 +3008,190 @@ public class UserManagementController implements Controller<SplitPane> {
         }
     }
 
-    public void onCheckRatingManipulation() {
-        List<GamePlayerStatsFX> allLoaded = new ArrayList<>(userLastGamesTable.getItems());
-        if (allLoaded.isEmpty()) {
-            Alert warn = new Alert(Alert.AlertType.WARNING, "No game data loaded. Select a player first.", ButtonType.OK);
-            warn.setTitle("Rating Manipulation Check");
-            applyDialogStylesheet(warn);
-            warn.showAndWait();
+    public void onOpenGameAnalysis() {
+        List<PlayerFX> selectedPlayers = userSearchTableView.getSelectionModel().getSelectedItems();
+        if (selectedPlayers.size() != 1) {
+            showRatingCheckAlert(Alert.AlertType.WARNING, "Select one player to check their game history.");
             return;
         }
 
-        // Determine how many games to analyse
-        int limit = Integer.MAX_VALUE;
-        String countText = ratingCheckGamesCountField.getText().trim();
-        if (!countText.isEmpty()) {
-            try {
-                limit = Integer.parseInt(countText);
-                if (limit <= 0) limit = Integer.MAX_VALUE;
-            } catch (NumberFormatException ignored) {}
+        PlayerFX player = selectedPlayers.getFirst();
+        FeaturedModFX featuredMod = featuredModFilterChoiceBox.getValue();
+        int days = parsePositiveLimit(ratingCheckDaysField.getText());
+        if (days < 0) {
+            showRatingCheckAlert(Alert.AlertType.WARNING, "Enter a positive number of days or leave the field blank for all games.");
+            return;
         }
-        // Create defensive copy and sort by game start time (newest-first) to ensure most recent games are analyzed
-        List<GamePlayerStatsFX> sortedGames = allLoaded.stream()
+
+        loadGameAnalysis(player, featuredMod, days == Integer.MAX_VALUE ? null : days, null);
+    }
+
+    /**
+     * Games loaded for the analysis: those of the last {@code days} days (all games when null), and how many games
+     * the player has in total with the same featured mod, when the API reports it.
+     */
+    private record GameHistory(List<GamePlayerStatsFX> games, Integer days, java.util.OptionalLong total) {
+    }
+
+    /**
+     * Loads the history off the FX thread and opens the analysis. {@code replacing} is an analysis dialog that is
+     * reloaded (for example with all games): it closes once the new one is open, and the user selection is not checked.
+     */
+    private void loadGameAnalysis(PlayerFX player, FeaturedModFX featuredMod, Integer days, Dialog<?> replacing) {
+        List<PlayerFX> selectedPlayers = userSearchTableView.getSelectionModel().getSelectedItems();
+        openGameAnalysisButton.setDisable(true);
+        setGameAnalysisLoading("Loading game history for " + player.getLogin() + "...");
+        CompletableFuture.supplyAsync(() -> {
+                    java.time.Instant since = days == null ? null
+                            : java.time.Instant.now().minus(java.time.Duration.ofDays(days));
+                    java.util.OptionalLong total = userService.countPlayedGames(player.getId(), featuredMod, null);
+                    java.util.OptionalLong inRange = since == null ? total
+                            : userService.countPlayedGames(player.getId(), featuredMod, since);
+                    int expected = inRange.isPresent() ? (int) Math.min(Integer.MAX_VALUE, inRange.getAsLong())
+                            : Integer.MAX_VALUE;
+                    var games = userService.getRecentPlayedGames(player.getId(), featuredMod, Integer.MAX_VALUE, since,
+                            loaded -> Platform.runLater(() -> gameAnalysisLoadingLabel.setText(
+                                    formatGameHistoryProgress(loaded, expected))));
+                    Platform.runLater(() -> gameAnalysisLoadingLabel.setText(
+                            String.format("Preparing %,d games...", games.size())));
+                    return new GameHistory(gamePlayerStatsMapper.map(games), days, total);
+                })
+                .whenComplete((history, error) -> Platform.runLater(() -> {
+                    // A reload keeps its dialog's player; a first load only opens for the player still selected
+                    java.util.function.BooleanSupplier selectionChanged = () -> replacing == null
+                            && (selectedPlayers.size() != 1 || selectedPlayers.getFirst() != player
+                            || !Objects.equals(featuredModFilterChoiceBox.getValue(), featuredMod));
+                    if (selectionChanged.getAsBoolean()) {
+                        clearGameAnalysisLoading();
+                        return;
+                    }
+                    List<GamePlayerStatsFX> games = history == null ? List.of() : history.games();
+                    if (error != null) {
+                        clearGameAnalysisLoading();
+                        log.warn("Could not load game history for rating check of player {}", player.getId(), error);
+                        showRatingCheckAlert(Alert.AlertType.ERROR, "Could not load game history. Try again.");
+                    } else if (games.isEmpty()) {
+                        clearGameAnalysisLoading();
+                        long total = history.total().orElse(0);
+                        if (history.days() != null && total > 0) {
+                            offerFullHistory(player, featuredMod, history.days(), total);
+                        } else {
+                            showRatingCheckAlert(Alert.AlertType.WARNING, "No games found for the selected player and filter.");
+                        }
+                    } else {
+                        // Building the dialog blocks the FX thread for large histories; let the status render first
+                        setGameAnalysisLoading(String.format("Building analysis for %,d games...", games.size()));
+                        PauseTransition renderStatus = new PauseTransition(javafx.util.Duration.millis(120));
+                        renderStatus.setOnFinished(e -> {
+                            if (selectionChanged.getAsBoolean()) {
+                                clearGameAnalysisLoading();
+                                return;
+                            }
+                            long started = System.nanoTime();
+                            Dialog<ButtonType> opened;
+                            try {
+                                opened = showGameAnalysis(player, featuredMod, games, history.days(), history.total());
+                                if (replacing != null) replacing.close();
+                            } finally {
+                                // Closing the owned status window activates the main window; raise the analysis after it
+                                clearGameAnalysisLoading();
+                            }
+                            log.debug("Game analysis for {} games built in {} ms", games.size(),
+                                    (System.nanoTime() - started) / 1_000_000);
+                            if (opened.getDialogPane().getScene().getWindow() instanceof Stage analysisStage) {
+                                Platform.runLater(() -> {
+                                    analysisStage.toFront();
+                                    analysisStage.requestFocus();
+                                });
+                            }
+                        });
+                        renderStatus.play();
+                    }
+                }));
+    }
+
+    /** The day range has no games but older ones exist: offer the full history instead of a dead end. */
+    private void offerFullHistory(PlayerFX player, FeaturedModFX featuredMod, int days, long total) {
+        ButtonType loadAll = new ButtonType(String.format("Load all %,d games", total), ButtonBar.ButtonData.OK_DONE);
+        Alert alert = new Alert(Alert.AlertType.INFORMATION, String.format(
+                "No games in the last %,d days. The player has %,d older games with this filter.", days, total),
+                loadAll, ButtonType.CANCEL);
+        alert.setTitle("Game Analysis");
+        applyDialogStylesheet(alert);
+        if (alert.showAndWait().orElse(ButtonType.CANCEL) == loadAll) {
+            loadGameAnalysis(player, featuredMod, null, null);
+        }
+    }
+
+    private Stage gameAnalysisStatusStage;
+
+    /**
+     * Shows the status in the Last Games row and in a small window over the client, so it is visible however the
+     * analysis was started (button or user context menu).
+     */
+    private void setGameAnalysisLoading(String status) {
+        gameAnalysisLoadingLabel.setText(status);
+        gameAnalysisLoading.setManaged(true);
+        gameAnalysisLoading.setVisible(true);
+        if (userSearchTableView.getScene() != null) userSearchTableView.getScene().setCursor(Cursor.WAIT);
+        if (gameAnalysisStatusStage == null && userSearchTableView.getScene() != null
+                && userSearchTableView.getScene().getWindow() instanceof Stage owner) {
+            ProgressIndicator spinner = new ProgressIndicator();
+            spinner.setPrefSize(28, 28);
+            Label text = new Label();
+            text.textProperty().bind(gameAnalysisLoadingLabel.textProperty());
+            HBox box = new HBox(12, spinner, text);
+            box.setAlignment(Pos.CENTER_LEFT);
+            box.setPadding(new Insets(14, 20, 14, 16));
+            box.getStyleClass().add("root");
+            Scene scene = new Scene(box);
+            scene.setCursor(Cursor.WAIT);
+            String stylesheet = localPreferences.getTabSettings().isDarkModeCheckBox()
+                    ? "/style/main-dark.css" : "/style/main-light.css";
+            var resource = getClass().getResource(stylesheet);
+            if (resource != null) scene.getStylesheets().add(resource.toExternalForm());
+            Stage stage = new Stage(javafx.stage.StageStyle.UTILITY);
+            stage.initOwner(owner);
+            stage.initModality(Modality.NONE);
+            stage.setTitle("Game Analysis");
+            stage.setResizable(false);
+            stage.setScene(scene);
+            stage.setOnShown(e -> {
+                stage.setX(owner.getX() + (owner.getWidth() - stage.getWidth()) / 2);
+                stage.setY(owner.getY() + (owner.getHeight() - stage.getHeight()) / 2);
+            });
+            gameAnalysisStatusStage = stage;
+            stage.show();
+        }
+    }
+
+    private void clearGameAnalysisLoading() {
+        gameAnalysisLoading.setVisible(false);
+        gameAnalysisLoading.setManaged(false);
+        openGameAnalysisButton.setDisable(false);
+        if (userSearchTableView.getScene() != null) userSearchTableView.getScene().setCursor(Cursor.DEFAULT);
+        if (gameAnalysisStatusStage != null) {
+            gameAnalysisStatusStage.close();
+            gameAnalysisStatusStage = null;
+        }
+    }
+
+    private static String formatGameHistoryProgress(int loaded, int limit) {
+        return limit == Integer.MAX_VALUE
+                ? String.format("%,d games loaded", loaded)
+                : String.format("%,d of %,d games loaded", loaded, limit);
+    }
+
+    private void showRatingCheckAlert(Alert.AlertType type, String message) {
+        Alert alert = new Alert(type, message, ButtonType.OK);
+        alert.setTitle("Game Analysis");
+        applyDialogStylesheet(alert);
+        alert.showAndWait();
+    }
+
+    private Dialog<ButtonType> showGameAnalysis(PlayerFX player, FeaturedModFX featuredMod, List<GamePlayerStatsFX> loadedGames,
+                                                Integer days, java.util.OptionalLong totalGames) {
+        List<GamePlayerStatsFX> games = loadedGames.stream()
                 .sorted((g1, g2) -> {
                     OffsetDateTime t1 = g1.getGame() != null ? g1.getGame().getStartTime() : null;
                     OffsetDateTime t2 = g2.getGame() != null ? g2.getGame().getStartTime() : null;
@@ -3016,55 +3201,49 @@ public class UserManagementController implements Controller<SplitPane> {
                     return t2.compareTo(t1); // Descending order (newest first)
                 })
                 .toList();
-        List<GamePlayerStatsFX> games = sortedGames.stream().limit(limit).toList();
-        int desyncLimit = parsePositiveLimit(desyncCheckGamesCountField.getText());
-        List<GamePlayerStatsFX> desyncGames = sortedGames.stream().limit(desyncLimit).toList();
-
         List<GamePlayerStatsFX> ratedGames = games.stream()
                 .filter(g -> g.ratingChangeProperty().get() != null)
                 .toList();
 
-        if (ratedGames.isEmpty() && !checkReplayDesyncsCheckBox.isSelected()) {
-            Alert warn = new Alert(Alert.AlertType.WARNING, "No rating journal data available for the selected games.", ButtonType.OK);
-            warn.setTitle("Rating Manipulation Check");
-            applyDialogStylesheet(warn);
-            warn.showAndWait();
-            return;
-        }
-
-        String playerName = (ratedGames.isEmpty() ? games : ratedGames).stream()
-                .map(g -> g.getPlayer() != null ? g.getPlayer().getLogin() : null)
-                .filter(Objects::nonNull)
-                .findFirst()
-                .orElse("Unknown");
-
         // --- Settings tab: threshold spinners ---
-        Spinner<Double> spLossRate     = new Spinner<>(new SpinnerValueFactory.DoubleSpinnerValueFactory(0, 100, 70, 5));
-        Spinner<Integer> spNetRating   = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(-5000, -1, -200, 50));
-        Spinner<Integer> spStreak      = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(1, 200, 10, 1));
-        Spinner<Integer> spDropPerGame = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(1, 500, 20, 5));
-        Spinner<Integer> spDropCount   = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(1, 200, 10, 1));
-        Spinner<Double> spInvalidRatio = new Spinner<>(new SpinnerValueFactory.DoubleSpinnerValueFactory(0, 100, 15, 5));
-        Spinner<Double> spLowScore     = new Spinner<>(new SpinnerValueFactory.DoubleSpinnerValueFactory(0, 100, 40, 5));
-        for (Spinner<?> sp : List.of(spLossRate, spNetRating, spStreak, spDropPerGame, spDropCount, spInvalidRatio, spLowScore)) {
+        // Latest multi-selection in any game list or on the chart; a Co-Players source
+        ObjectProperty<List<GamePlayerStatsFX>> selectedGames = new SimpleObjectProperty<>(List.of());
+
+        // Values are saved, so a moderator's own thresholds survive closing the dialog
+        LocalPreferences.TabUserManagement ip = localPreferences.getTabUserManagement();
+        Spinner<Double> spLossRate     = new Spinner<>(new SpinnerValueFactory.DoubleSpinnerValueFactory(0, 100, ip.getIndicatorLossRatePct(), 5));
+        Spinner<Integer> spNetRating   = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(-5000, -1, ip.getIndicatorNetRatingMin(), 50));
+        Spinner<Integer> spStreak      = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(1, 200, ip.getIndicatorLossStreakMin(), 1));
+        Spinner<Integer> spDropPerGame = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(1, 500, ip.getIndicatorDropPerGame(), 5));
+        Spinner<Double> spDropShare    = new Spinner<>(new SpinnerValueFactory.DoubleSpinnerValueFactory(0, 100, ip.getIndicatorDropSharePct(), 1));
+        Spinner<Double> spInvalidRatio = new Spinner<>(new SpinnerValueFactory.DoubleSpinnerValueFactory(0, 100, ip.getIndicatorInvalidPct(), 5));
+        Spinner<Double> spQuickLoss    = new Spinner<>(new SpinnerValueFactory.DoubleSpinnerValueFactory(0, 100, ip.getIndicatorQuickLossPct(), 5));
+        for (Spinner<?> sp : List.of(spLossRate, spNetRating, spStreak, spDropPerGame, spDropShare, spInvalidRatio, spQuickLoss)) {
             sp.setEditable(true);
             sp.setPrefWidth(110);
         }
+        spLossRate.valueProperty().addListener((obs, o, n) -> ip.setIndicatorLossRatePct(n));
+        spNetRating.valueProperty().addListener((obs, o, n) -> ip.setIndicatorNetRatingMin(n));
+        spStreak.valueProperty().addListener((obs, o, n) -> ip.setIndicatorLossStreakMin(n));
+        spDropPerGame.valueProperty().addListener((obs, o, n) -> ip.setIndicatorDropPerGame(n));
+        spDropShare.valueProperty().addListener((obs, o, n) -> ip.setIndicatorDropSharePct(n));
+        spInvalidRatio.valueProperty().addListener((obs, o, n) -> ip.setIndicatorInvalidPct(n));
+        spQuickLoss.valueProperty().addListener((obs, o, n) -> ip.setIndicatorQuickLossPct(n));
 
         GridPane settingsGrid = new GridPane();
         settingsGrid.setHgap(12);
         settingsGrid.setVgap(8);
         settingsGrid.setPadding(new Insets(16));
         String[][] settingsRows = {
-            {"Loss Rate flag when above (%)",             "default: 70"},
-            {"Net Rating Change flag when below (pts)",   "default: −200"},
-            {"Consecutive Loss Streak flag when >= (games)", "default: 10"},
-            {"Per-game Rating Drop flag threshold (pts)", "default: 20"},
-            {"Count of such drops to flag (games)",       "default: 10"},
-            {"Invalid Games Ratio flag when above (%)",   "default: 15"},
-            {"Low/Zero Score Games flag when above (%)",  "default: 40"},
+            {"Loss Rate flag when above (%)",                         "default: 70 | share of rated games lost"},
+            {"Net Rating Change flag when below (pts)",               "default: −200 | oldest to newest rated game"},
+            {"Consecutive Loss Streak flag when >= (games)",          "default: 10"},
+            {"Big single-game drop: rating lost in one game (pts)",   "default: 40"},
+            {"Big single-game drops flag when above (% of rated)",    "default: 5"},
+            {"Result-invalid Games flag when above (%)",              "default: 20 | too short, unknown result, desyncs, mutual draw"},
+            {"Quick Rated Losses flag when above (% of losses)",      "default: 20 | game length limit set on Drop Flags tab"},
         };
-        Spinner<?>[] spinners = {spLossRate, spNetRating, spStreak, spDropPerGame, spDropCount, spInvalidRatio, spLowScore};
+        Spinner<?>[] spinners = {spLossRate, spNetRating, spStreak, spDropPerGame, spDropShare, spInvalidRatio, spQuickLoss};
         for (int i = 0; i < settingsRows.length; i++) {
             settingsGrid.add(new Label(settingsRows[i][0]), 0, i);
             settingsGrid.add(spinners[i], 1, i);
@@ -3079,44 +3258,64 @@ public class UserManagementController implements Controller<SplitPane> {
         textArea.setWrapText(false);
         textArea.setStyle("-fx-font-family: monospace; -fx-font-size: 12;");
         textArea.setPrefWidth(840);
-        textArea.setPrefHeight(420);
+        textArea.setPrefHeight(170);
+        textArea.setMinHeight(150);
+
+        // Games behind each indicator, refreshed together with the summary text
+        Map<String, List<GamePlayerStatsFX>> indicatorGames = new LinkedHashMap<>();
+        ComboBox<String> indicatorChoice = new ComboBox<>();
+        TableView<GamePlayerStatsFX> indicatorGamesTable = buildIndicatorGamesTable();
+        Label indicatorGamesHint = new Label();
 
         // Recomputes the analysis text from the current spinner values and updates textArea
-        final List<GamePlayerStatsFX> gamesFinal = games;
-        final List<GamePlayerStatsFX> ratedGamesFinal = ratedGames;
+        // Validity does not need rating data, so these lists exist even without rated games
+        List<GamePlayerStatsFX> invalidGames = games.stream()
+                .filter(g -> g.getGame() != null && RESULT_INVALIDITY.contains(g.getGame().getValidity()))
+                .toList();
+        List<GamePlayerStatsFX> setupInvalidGames = games.stream()
+                .filter(g -> g.getGame() != null && g.getGame().getValidity() != null
+                        && g.getGame().getValidity() != Validity.VALID
+                        && !RESULT_INVALIDITY.contains(g.getGame().getValidity()))
+                .toList();
         Runnable runAnalysis = () -> {
-            if (ratedGamesFinal.isEmpty()) {
-                textArea.setText("No rating journal data available for the selected games.");
+            indicatorGames.clear();
+            if (ratedGames.isEmpty()) {
+                textArea.setText(String.format("No rating journal data available for the selected games.%n%n"
+                                + "Result-invalid games: %d of %d | Setup-invalid games: %d",
+                        invalidGames.size(), games.size(), setupInvalidGames.size()));
+                putIndicatorGames(indicatorGames, false, "Result-invalid games", invalidGames);
+                putIndicatorGames(indicatorGames, false, "Setup-invalid games", setupInvalidGames);
+                refreshIndicatorGames(indicatorChoice, indicatorGames, indicatorGamesTable);
                 return;
             }
             double lossRatePct  = spLossRate.getValue();
             int netRatingMin    = spNetRating.getValue();
             int streakMin       = spStreak.getValue();
             int dropPerGame     = spDropPerGame.getValue();
-            int dropCountMin    = spDropCount.getValue();
+            double dropSharePct = spDropShare.getValue();
             double invalidPct   = spInvalidRatio.getValue();
-            double lowScorePct  = spLowScore.getValue();
+            double quickLossPct = spQuickLoss.getValue();
+            int quickMinutes    = localPreferences.getTabUserManagement().getDropFlagShortGameMinutes();
 
             int fc = 0;
             StringBuilder report = new StringBuilder();
-            report.append(String.format("Analyzed %d games (%d with rating data) for: %s%n%n",
-                    gamesFinal.size(), ratedGamesFinal.size(), playerName));
-            report.append(String.format("%-8s %-55s %s%n", "Status", "Check", "Value"));
+            report.append(String.format("%-8s %-53s %s%n", "Status", "Indicator", "Result"));
             report.append("─".repeat(100)).append("\n");
 
             // Check 1: Loss rate
-            long losses = ratedGamesFinal.stream()
+            List<GamePlayerStatsFX> lossGames = ratedGames.stream()
                     .filter(g -> g.ratingChangeProperty().get().doubleValue() < 0)
-                    .count();
-            double lossRate = (double) losses / ratedGamesFinal.size() * 100.0;
+                    .toList();
+            long losses = lossGames.size();
+            double lossRate = (double) losses / ratedGames.size() * 100.0;
             boolean lossRateFlag = lossRate > lossRatePct;
             if (lossRateFlag) fc++;
             report.append(formatCheckLine(lossRateFlag,
                     String.format("Loss Rate (threshold: >%.0f%%)", lossRatePct),
-                    String.format("%.1f%% (%d / %d games)", lossRate, losses, ratedGamesFinal.size())));
+                    String.format("%.1f%% (%d / %d games)", lossRate, losses, ratedGames.size())));
 
             // Check 2: Net rating trend
-            List<GamePlayerStatsFX> withFull = ratedGamesFinal.stream()
+            List<GamePlayerStatsFX> withFull = ratedGames.stream()
                     .filter(g -> g.beforeRatingProperty().get() != null && g.afterRatingProperty().get() != null)
                     .toList();
             int netRatingChange = 0;
@@ -3133,11 +3332,15 @@ public class UserManagementController implements Controller<SplitPane> {
                     String.format("%+d points", netRatingChange)));
 
             // Check 3: Max consecutive loss streak
-            int maxStreak = 0, cur = 0;
-            for (GamePlayerStatsFX g : ratedGamesFinal) {
-                if (g.ratingChangeProperty().get().doubleValue() < 0) { cur++; maxStreak = Math.max(maxStreak, cur); }
-                else cur = 0;
+            int maxStreak = 0, cur = 0, maxStreakEnd = -1;
+            for (int i = 0; i < ratedGames.size(); i++) {
+                if (ratedGames.get(i).ratingChangeProperty().get().doubleValue() < 0) {
+                    cur++;
+                    if (cur > maxStreak) { maxStreak = cur; maxStreakEnd = i; }
+                } else cur = 0;
             }
+            List<GamePlayerStatsFX> streakGames = maxStreak == 0 ? List.of()
+                    : ratedGames.subList(maxStreakEnd - maxStreak + 1, maxStreakEnd + 1);
             boolean streakFlag = maxStreak >= streakMin;
             if (streakFlag) fc++;
             report.append(formatCheckLine(streakFlag,
@@ -3145,62 +3348,94 @@ public class UserManagementController implements Controller<SplitPane> {
                     maxStreak + " games in a row"));
 
             // Check 4: Heavy per-game rating drops
-            long heavyDrops = ratedGamesFinal.stream()
+            List<GamePlayerStatsFX> heavyDropGames = ratedGames.stream()
                     .filter(g -> g.ratingChangeProperty().get().doubleValue() <= -dropPerGame)
-                    .count();
-            boolean heavyDropFlag = heavyDrops >= dropCountMin;
+                    .toList();
+            // A fixed count means nothing across 50 vs 1,000 games, so compare against the rated-game share
+            long heavyDrops = heavyDropGames.size();
+            double heavyDropShare = (double) heavyDrops / ratedGames.size() * 100.0;
+            boolean heavyDropFlag = heavyDropShare > dropSharePct;
             if (heavyDropFlag) fc++;
             report.append(formatCheckLine(heavyDropFlag,
-                    String.format("Games With Drop >= -%d Rating (threshold: >=%d games)", dropPerGame, dropCountMin),
-                    heavyDrops + " games"));
+                    String.format("Big single-game drops %d+ pts (threshold: >%.0f%%)", dropPerGame, dropSharePct),
+                    String.format("%.1f%% (%d / %d games)", heavyDropShare, heavyDrops, ratedGames.size())));
 
-            // Check 5: Invalid game ratio
-            long invalidCount = gamesFinal.stream()
-                    .filter(g -> g.getGame() != null
-                            && g.getGame().getValidity() != null
-                            && g.getGame().getValidity() != Validity.VALID)
-                    .count();
-            double invalidRate = (double) invalidCount / gamesFinal.size() * 100.0;
+            // Check 5: Invalid games. Only results that can hide throwing count; lobby setup (AI, cheats/sandbox,
+            // mods, maps, uneven/FFA/coop, restrictions) makes games unranked without being abuse.
+            long invalidCount = invalidGames.size();
+            double invalidRate = (double) invalidCount / games.size() * 100.0;
             boolean invalidFlag = invalidRate > invalidPct;
             if (invalidFlag) fc++;
             report.append(formatCheckLine(invalidFlag,
-                    String.format("Invalid Games Ratio (threshold: >%.0f%%)", invalidPct),
-                    String.format("%.1f%% (%d / %d games)", invalidRate, invalidCount, gamesFinal.size())));
+                    String.format("Result-invalid Games (threshold: >%.0f%%)", invalidPct),
+                    String.format("%.1f%% (%d / %d games)", invalidRate, invalidCount, games.size())));
 
-            // Check 6: Low/zero score pattern
-            List<GamePlayerStatsFX> scoredGames = gamesFinal.stream()
-                    .filter(g -> g.getScore() != null).toList();
-            if (!scoredGames.isEmpty()) {
-                long lowScoreCount = scoredGames.stream().filter(g -> g.getScore() <= 0).count();
-                double lowScoreRate = (double) lowScoreCount / scoredGames.size() * 100.0;
-                boolean lowScoreFlag = lowScoreRate > lowScorePct;
-                if (lowScoreFlag) fc++;
-                report.append(formatCheckLine(lowScoreFlag,
-                        String.format("Low/Zero Score Games (threshold: >%.0f%%)", lowScorePct),
-                        String.format("%.1f%% (%d / %d scored games)", lowScoreRate, lowScoreCount, scoredGames.size())));
-            }
+            // Check 6: Quick rated losses (leaving early). Replaces the old score check: the score field is the
+            // reported result (+10/-10/0), so "score <= 0" only repeated losses plus no-result/sandbox games.
+            List<GamePlayerStatsFX> quickLossGames = lossGames.stream()
+                    .filter(g -> { Duration d = gameDuration(g); return d != null && d.toMinutes() < quickMinutes; })
+                    .toList();
+            long timedLosses = lossGames.stream().filter(g -> gameDuration(g) != null).count();
+            double quickLossRate = timedLosses == 0 ? 0 : (double) quickLossGames.size() / timedLosses * 100.0;
+            boolean quickLossFlag = quickLossRate > quickLossPct;
+            if (quickLossFlag) fc++;
+            report.append(formatCheckLine(quickLossFlag,
+                    String.format("Rated losses under %d min (threshold: >%.0f%%)", quickMinutes, quickLossPct),
+                    String.format("%.1f%% (%d / %d losses)", quickLossRate, quickLossGames.size(), timedLosses)));
 
+            // Check 7: Large rating drops (settings on the Drop Flags tab)
+            List<DropFlag> dropFlags = computeDropFlags(games);
+            List<DropFlag> signalledDrops = dropFlags.stream().filter(f -> !f.signals().isEmpty()).toList();
+            boolean dropFlag = !signalledDrops.isEmpty();
+            if (dropFlag) fc++;
+            LocalPreferences.TabUserManagement dropPrefs = localPreferences.getTabUserManagement();
+            report.append(formatCheckLine(dropFlag,
+                    String.format("Rating drops >=%d pts in <=%d games with signals",
+                            dropPrefs.getDropFlagMinPoints(), dropPrefs.getDropFlagMaxGames()),
+                    String.format("%d of %d drops (see Drop Flags tab)", signalledDrops.size(), dropFlags.size())));
+
+            report.append(String.format("[%-4s]  %-53s %s%n", "INFO", "Setup-invalid games (not counted)",
+                    String.format("%d games: AI, cheats/sandbox, mods, maps, unranked setups", setupInvalidGames.size())));
             report.append("─".repeat(100)).append("\n");
-            String verdict;
-            if (fc == 0)       verdict = "VERDICT: CLEAN — No suspicious patterns detected.";
-            else if (fc <= 2)  verdict = String.format("VERDICT: SUSPICIOUS — %d indicator(s) flagged. Manual review recommended.", fc);
-            else               verdict = String.format("VERDICT: HIGH RISK — %d indicators flagged. Strong signs of rating manipulation.", fc);
-            report.append("\n").append(verdict).append("\n");
-            textArea.setText(report.toString());
+            textArea.setText(String.format("%d indicators flagged | thresholds: Indicator Thresholds tab (saved)%n%n", fc)
+                    + report);
+
+            putIndicatorGames(indicatorGames, streakFlag, "Longest loss streak", streakGames);
+            putIndicatorGames(indicatorGames, heavyDropFlag, "Single-game drops of " + dropPerGame + "+ points", heavyDropGames);
+            putIndicatorGames(indicatorGames, invalidFlag, "Result-invalid games", invalidGames);
+            putIndicatorGames(indicatorGames, quickLossFlag, "Rated losses under " + quickMinutes + " min", quickLossGames);
+            putIndicatorGames(indicatorGames, false, "Setup-invalid games", setupInvalidGames);
+            putIndicatorGames(indicatorGames, lossRateFlag, "Losses", lossGames);
+            putIndicatorGames(indicatorGames, dropFlag, "Games in signalled drops",
+                    signalledDrops.stream().flatMap(f -> f.games().stream()).distinct().toList());
+            refreshIndicatorGames(indicatorChoice, indicatorGames, indicatorGamesTable);
         };
 
+        indicatorChoice.valueProperty().addListener((obs, o, n) -> {
+            List<GamePlayerStatsFX> selected = n == null ? List.of() : indicatorGames.getOrDefault(n, List.of());
+            indicatorGamesTable.getItems().setAll(selected);
+            indicatorGamesHint.setText(n == null ? ""
+                    : String.format("%,d games | double-click a row to start its replay", selected.size()));
+        });
         runAnalysis.run();
         for (Spinner<?> sp : spinners) sp.valueProperty().addListener((obs, o, n) -> runAnalysis.run());
 
+        Label indicatorChoiceLabel = new Label("Games for");
+        indicatorChoiceLabel.setLabelFor(indicatorChoice);
+        HBox indicatorControls = new HBox(8, indicatorChoiceLabel, indicatorChoice,
+                buildGameTableActions(indicatorGamesTable, selectedGames), indicatorGamesHint);
+        indicatorControls.setAlignment(Pos.CENTER_LEFT);
+        VBox indicatorsContent = new VBox(8, textArea, indicatorControls, indicatorGamesTable);
+        indicatorsContent.setPadding(new Insets(8, 0, 0, 0));
+        VBox.setVgrow(indicatorGamesTable, javafx.scene.layout.Priority.ALWAYS);
+
         // --- Rating History chart tab ---
         // Reverse so index 0 = oldest game (left of chart)
-        List<GamePlayerStatsFX> chronological = new ArrayList<>(desyncGames);
+        List<GamePlayerStatsFX> chronological = new ArrayList<>(games);
         Collections.reverse(chronological);
 
         // Build one series per leaderboard, using epoch-seconds as X so the axis shows real dates.
         LinkedHashMap<String, XYChart.Series<Number, Number>> seriesMap = new LinkedHashMap<>();
-        // Parallel map: epoch-second → formatted date string, for tooltips
-        LinkedHashMap<Long, String> epochToLabel = new LinkedHashMap<>();
         long minEpoch = Long.MAX_VALUE;
         long maxEpoch = Long.MIN_VALUE;
 
@@ -3211,8 +3446,6 @@ public class UserManagementController implements Controller<SplitPane> {
             long epochSec = time.toEpochSecond();
             minEpoch = Math.min(minEpoch, epochSec);
             maxEpoch = Math.max(maxEpoch, epochSec);
-            epochToLabel.put(epochSec,
-                    time.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")));
 
             for (LeaderboardRatingJournalFX journal : g.getLeaderboardRatingJournals()) {
                 LeaderboardFX lb = journal.getLeaderboard();
@@ -3228,7 +3461,9 @@ public class UserManagementController implements Controller<SplitPane> {
                     s.setName(n);
                     return s;
                 });
-                series.getData().add(new XYChart.Data<>(epochSec, beforeRating));
+                XYChart.Data<Number, Number> point = new XYChart.Data<>(epochSec, beforeRating);
+                point.setExtraValue(new RatingChartPoint(g, journal, lbName, false));
+                series.getData().add(point);
             }
         }
         // Append final afterRating for each leaderboard from the newest game
@@ -3247,7 +3482,11 @@ public class UserManagementController implements Controller<SplitPane> {
                 if (afterMean == null || afterDev == null) continue;
                 int afterRating = (int) (afterMean - 3 * afterDev);
                 XYChart.Series<Number, Number> s = seriesMap.get(lbName);
-                if (s != null) s.getData().add(new XYChart.Data<>(newestEpoch, afterRating));
+                if (s != null) {
+                    XYChart.Data<Number, Number> point = new XYChart.Data<>(newestEpoch, afterRating);
+                    point.setExtraValue(new RatingChartPoint(newest, journal, lbName, true));
+                    s.getData().add(point);
+                }
             }
         }
 
@@ -3264,9 +3503,13 @@ public class UserManagementController implements Controller<SplitPane> {
         xAxis.setLabel("Date");
         xAxis.setMinorTickVisible(false);
         xAxis.setTickLabelRotation(40);
+        DateTimeFormatter axisTimeFmt = DateTimeFormatter.ofPattern("MM-dd HH:mm");
         xAxis.setTickLabelFormatter(new StringConverter<>() {
             @Override public String toString(Number v) {
-                return Instant.ofEpochSecond(v.longValue()).atZone(ZoneId.systemDefault()).format(axisDateFmt);
+                // Show times once zoomed in to a few days, otherwise dates
+                boolean zoomedIn = xAxis.getUpperBound() - xAxis.getLowerBound() < 3 * 86400L;
+                return Instant.ofEpochSecond(v.longValue()).atZone(ZoneId.systemDefault())
+                        .format(zoomedIn ? axisTimeFmt : axisDateFmt);
             }
             @Override public Number fromString(String s) { return null; }
         });
@@ -3275,15 +3518,88 @@ public class UserManagementController implements Controller<SplitPane> {
         yAxis.setLabel("Rating");
         yAxis.setAutoRanging(true);
         yAxis.setForceZeroInRange(false);
+        yAxis.setTickLabelFormatter(new StringConverter<>() {
+            @Override public String toString(Number v) { return String.valueOf(Math.round(v.doubleValue())); }
+            @Override public Number fromString(String s) { return null; }
+        });
 
         LineChart<Number, Number> chart = new LineChart<>(xAxis, yAxis);
-        chart.setTitle("Rating History — " + playerName + " (last " + games.size() + " games)");
         chart.setAnimated(false);
         chart.setLegendVisible(seriesMap.size() > 1);
-        chart.setCreateSymbols(totalPoints <= 150);
+        chart.setCreateSymbols(true);
         chart.setPrefWidth(840);
         chart.setPrefHeight(440);
+        // Series colors without red/green, so the win/loss point colors stay readable on top of the lines
+        StringBuilder chartColors = new StringBuilder();
+        for (int i = 0; i < RATING_CHART_COLORS.length; i++) {
+            chartColors.append("CHART_COLOR_").append(i + 1).append(": ").append(RATING_CHART_COLORS[i]).append("; ");
+        }
+        chart.setStyle(chartColors.toString());
         chart.getData().addAll(seriesMap.values());
+        for (XYChart.Series<Number, Number> series : chart.getData()) {
+            if (series.getNode() != null) series.getNode().setStyle("-fx-stroke-width: 1.5px;");
+        }
+
+        String chartHint = "Click a point: start replay | Ctrl+click or Shift+drag: select | Right-click: copy IDs | "
+                + "Drag: zoom, double-click: reset | Green = win, red = loss";
+        Label chartStatus = new Label(chartHint);
+        chartStatus.setMaxWidth(Double.MAX_VALUE);
+        RatingChartSelection chartSelection = new RatingChartSelection();
+        Tooltip chartHoverTip = new Tooltip();
+        chartHoverTip.setAutoHide(true);
+        RatingChartContext chartContext = new RatingChartContext(chartStatus, chartHint,
+                new SimpleBooleanProperty(false), chartSelection, chartHoverTip);
+        var chartCss = getClass().getResource("/style/game-analysis.css");
+        if (chartCss != null) chart.getStylesheets().add(chartCss.toExternalForm());
+        for (XYChart.Series<Number, Number> series : chart.getData()) {
+            for (XYChart.Data<Number, Number> data : series.getData()) {
+                if (data.getNode() != null && data.getExtraValue() instanceof RatingChartPoint point) {
+                    decorateRatingChartPoint(data.getNode(), point, chartContext);
+                }
+            }
+        }
+        Button copySelectedIdsButton = new Button();
+        copySelectedIdsButton.textProperty().bind(Bindings.format("Copy Selected IDs (%d)",
+                chartSelection.selectedGameCountProperty()));
+        copySelectedIdsButton.disableProperty().bind(chartSelection.selectedGameCountProperty().isEqualTo(0));
+        copySelectedIdsButton.setOnAction(e -> copyToClipboard(String.join(", ", chartSelection.selectedGameIds())));
+        Button clearSelectionButton = new Button("Clear Selection");
+        clearSelectionButton.disableProperty().bind(chartSelection.selectedGameCountProperty().isEqualTo(0));
+        clearSelectionButton.setOnAction(e -> chartSelection.clear());
+        AtomicReference<List<GamePlayerStatsFX>> chartPublished = new AtomicReference<>(List.of());
+        chartSelection.selectedGameCountProperty().addListener((obs, o, n) -> {
+            if (n.intValue() > 0) {
+                chartPublished.set(chartSelection.selectedGames());
+                selectedGames.set(chartPublished.get());
+            } else if (selectedGames.get() == chartPublished.get()) {
+                // Only withdraw the chart's own selection, not a newer one from a game list
+                selectedGames.set(List.of());
+            }
+        });
+        chart.setOnContextMenuRequested(e -> ratingChartSelectionMenu(chartSelection).show(chart, e.getScreenX(), e.getScreenY()));
+
+        // Leaderboard toggles replace the built-in legend; the range controls own the axes from here on
+        chart.setLegendVisible(false);
+        yAxis.setAutoRanging(false);
+        RatingChartRange rangeControls = new RatingChartRange(chart, xAxis, yAxis, axisMin, axisMax);
+        HBox leaderboardToggles = new HBox(10);
+        leaderboardToggles.setAlignment(Pos.CENTER_LEFT);
+        List<String> hiddenLeaderboards = localPreferences.getTabUserManagement().getRatingChartHiddenLeaderboards();
+        for (int i = 0; i < chart.getData().size(); i++) {
+            XYChart.Series<Number, Number> series = chart.getData().get(i);
+            CheckBox toggle = new CheckBox(series.getName());
+            toggle.setGraphic(new javafx.scene.shape.Circle(5, Color.web(RATING_CHART_COLORS[i % RATING_CHART_COLORS.length])));
+            toggle.setSelected(!hiddenLeaderboards.contains(series.getName()));
+            toggle.selectedProperty().addListener((obs, o, shown) -> {
+                setSeriesVisible(series, shown);
+                hiddenLeaderboards.remove(series.getName());
+                if (!shown) hiddenLeaderboards.add(series.getName());
+                rangeControls.fitY();
+            });
+            setSeriesVisible(series, toggle.isSelected());
+            leaderboardToggles.getChildren().add(toggle);
+        }
+        rangeControls.showRange(axisMin, axisMax, true);
 
         // Drag-select zoom: draw a selection box; on release, zoom to that region.
         // Double-click resets to full view.
@@ -3295,6 +3611,7 @@ public class UserManagementController implements Controller<SplitPane> {
         selectionRect.setMouseTransparent(true);
         Pane overlay = new Pane(selectionRect);
         overlay.setMouseTransparent(true);
+        installRatingChartCrosshair(chart, xAxis, yAxis, overlay);
         StackPane chartContainer = new StackPane(chart, overlay);
 
         final double[] dragAnchor = {0, 0};
@@ -3325,6 +3642,19 @@ public class UserManagementController implements Controller<SplitPane> {
             double w = selectionRect.getWidth();
             double h = selectionRect.getHeight();
             if (w < 10 || h < 10) return; // ignore tiny drags / clicks
+            if (e.isShiftDown()) {
+                // Shift+drag adds every point inside the box to the selection instead of zooming
+                javafx.geometry.Bounds box = new javafx.geometry.BoundingBox(
+                        selectionRect.getX(), selectionRect.getY(), w, h);
+                List<javafx.scene.Node> inBox = new ArrayList<>();
+                chartSelection.points().keySet().forEach(node -> {
+                    if (!node.isVisible() || node.getScene() == null) return;
+                    javafx.geometry.Bounds b = chart.sceneToLocal(node.localToScene(node.getBoundsInLocal()));
+                    if (box.contains(b.getCenterX(), b.getCenterY())) inBox.add(node);
+                });
+                chartSelection.select(inBox);
+                return;
+            }
             // Convert chart-local pixel coords to data values via axis coordinate transforms
             double x1 = selectionRect.getX();
             double x2 = x1 + w;
@@ -3334,125 +3664,1497 @@ public class UserManagementController implements Controller<SplitPane> {
             double dataX2 = xAxis.getValueForDisplay(xAxis.sceneToLocal(chart.localToScene(x2, y1)).getX()).doubleValue();
             double dataY1 = yAxis.getValueForDisplay(yAxis.sceneToLocal(chart.localToScene(x1, y1)).getY()).doubleValue();
             double dataY2 = yAxis.getValueForDisplay(yAxis.sceneToLocal(chart.localToScene(x1, y2)).getY()).doubleValue();
-            long newMin = (long) Math.min(dataX1, dataX2);
-            long newMax = (long) Math.max(dataX1, dataX2);
-            long newTickUnit = Math.max(3600L, (newMax - newMin) / 8);
-            xAxis.setLowerBound(newMin);
-            xAxis.setUpperBound(newMax);
-            xAxis.setTickUnit(newTickUnit);
-            yAxis.setAutoRanging(false);
+            rangeControls.showRange((long) Math.min(dataX1, dataX2), (long) Math.max(dataX1, dataX2), false);
             yAxis.setLowerBound(Math.min(dataY1, dataY2));
             yAxis.setUpperBound(Math.max(dataY1, dataY2));
         });
         // Double-click resets zoom to the full data range
         chart.setOnMouseClicked(e -> {
-            if (e.getClickCount() == 2) {
-                xAxis.setLowerBound(axisMin);
-                xAxis.setUpperBound(axisMax);
-                xAxis.setTickUnit(tickUnit);
-                yAxis.setAutoRanging(true);
-            }
+            if (e.getClickCount() == 2) rangeControls.showRange(axisMin, axisMax, true);
         });
 
-        Label desyncStatus = new Label(checkReplayDesyncsCheckBox.isSelected()
-                ? "Desync history: checking " + desyncGames.size() + " replay(s), newest first…"
-                : "Desync checking is disabled. Enable it before running the check.");
-        TextArea desyncLog = new TextArea("Detected desyncs will be listed here.");
-        desyncLog.setEditable(false);
-        desyncLog.setWrapText(false);
-        desyncLog.setStyle("-fx-font-family: monospace; -fx-font-size: 12;");
-        VBox desyncContent = new VBox(8, desyncStatus, new Label("Detected desyncs"), desyncLog);
-        VBox.setVgrow(desyncLog, javafx.scene.layout.Priority.ALWAYS);
-
-        if (checkReplayDesyncsCheckBox.isSelected()) CompletableFuture.runAsync(() -> {
-            int desyncCount = 0;
-            int checkedCount = 0;
-            HttpClient httpClient = HttpClient.newBuilder()
-                    .followRedirects(HttpClient.Redirect.NORMAL)
-                    .connectTimeout(java.time.Duration.ofSeconds(15))
-                    .build();
-            for (GamePlayerStatsFX gameStats : desyncGames) {
-                if (gameStats.getGame() == null || gameStats.getGame().getId() == null) continue;
-                Path replayFile = null;
-                    boolean desync = false;
-                try {
-                    String replayUrl = gameStats.getGame().getReplayUrl(replayDownLoadFormat);
-                    if (replayUrl == null || replayUrl.isBlank()) continue;
-                    replayFile = replayStorageService.createTemporaryReplayFile("rating-desync-");
-                    // Count replay downloads in the same rolling request budget shown in the title bar.
-                    FafApiCommunicationService.checkRateLimit();
-                    HttpRequest request = HttpRequest.newBuilder(URI.create(replayUrl))
-                            .timeout(java.time.Duration.ofSeconds(30))
-                            .build();
-                    HttpResponse<Path> response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(replayFile));
-                    if (response.statusCode() != 200) continue;
-                    try (ReplayStorageService.PreparedReplay prepared = replayStorageService.prepareReplayForParsing(replayFile)) {
-                        ReplayDataParser parser = new ReplayDataParser(prepared.path(), objectMapper);
-                        desync = ReplayAnalysisController
-                                .checkReplayEventsForDesync(parser.getEvents())
-                                .desync();
-                    }
-                    checkedCount++;
-                    if (desync) desyncCount++;
-                    final boolean pointDesync = desync;
-                    final String gameId = String.valueOf(gameStats.getGame().getId());
-                    final OffsetDateTime pointTime = gameStats.getScoreTime() != null ? gameStats.getScoreTime() : gameStats.getGame().getStartTime();
-                    final String gameDate = pointTime == null
-                            ? "Unknown date"
-                            : pointTime.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
-                    if (pointDesync) Platform.runLater(() -> {
-                        if (desyncLog.getText().equals("Detected desyncs will be listed here.")) {
-                            desyncLog.clear();
-                        }
-                        desyncLog.appendText("Game " + gameId + " | " + gameDate + " | Desync detected\n");
-                    });
-                } catch (Exception e) {
-                    log.debug("Could not check replay for game {}", gameStats.getGame().getId(), e);
-                } finally {
-                    if (replayFile != null) try { Files.deleteIfExists(replayFile); } catch (IOException ignored) { }
-                }
-                final int checked = checkedCount, found = desyncCount;
-                Platform.runLater(() -> desyncStatus.setText("Desync history: " + found + " desync(s), " + checked + "/" + desyncGames.size() + " replays checked."));
-            }
-            int finalCheckedCount = checkedCount;
-            Platform.runLater(() -> { if (finalCheckedCount == 0) desyncStatus.setText("Desync history: no replay data could be checked."); });
-        });
-
-        // --- Tabbed dialog ---
-        Tab analysisTab = new Tab("Analysis", textArea);
-        analysisTab.setClosable(false);
-        Tab chartTab = new Tab("Rating History", chartContainer);
-        chartTab.setClosable(false);
-        Tab desyncTab = new Tab("Desync History", desyncContent);
-        desyncTab.setClosable(false);
-        Tab settingsTab = new Tab("Settings", settingsGrid);
-        settingsTab.setClosable(false);
-
-        TabPane tabPane = new TabPane(analysisTab, chartTab, desyncTab, settingsTab);
-        if (ratedGames.isEmpty()) {
-            tabPane.getSelectionModel().select(desyncTab);
-        }
-
+        // Non-modal and unowned: the client stays usable and the main window can be brought in front of the analysis
         Dialog<ButtonType> dialog = new Dialog<>();
-        dialog.setTitle("Rating Manipulation Analysis — " + playerName);
-        dialog.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
-        dialog.getDialogPane().setContent(tabPane);
+        dialog.initModality(Modality.NONE);
+        if (openGameAnalysisButton.getScene().getWindow() instanceof Stage mainStage
+                && dialog.getDialogPane().getScene().getWindow() instanceof Stage dialogStage) {
+            dialogStage.getIcons().setAll(mainStage.getIcons());
+        }
+        dialog.setTitle("Game Analysis - " + player.getLogin());
+        dialog.setResizable(true);
+        ButtonType screenshotType = new ButtonType("Copy Screenshot", ButtonBar.ButtonData.OTHER);
+        dialog.getDialogPane().getButtonTypes().addAll(screenshotType, ButtonType.CLOSE);
+        Button screenshotButton = (Button) dialog.getDialogPane().lookupButton(screenshotType);
+        screenshotButton.setTooltip(new Tooltip("Copy an image of this window to the clipboard"));
+        screenshotButton.addEventFilter(javafx.event.ActionEvent.ACTION, event -> {
+            event.consume(); // keep the dialog open
+            copyWindowScreenshot(dialog.getDialogPane(), screenshotButton, screenshotType.getText());
+        });
+
+        // Buttons keep their full text; the hint line is what shrinks on narrow windows
+        copySelectedIdsButton.setMinWidth(Region.USE_PREF_SIZE);
+        clearSelectionButton.setMinWidth(Region.USE_PREF_SIZE);
+        chartStatus.setMinWidth(0);
+        HBox chartFooter = new HBox(8, chartStatus, copySelectedIdsButton, clearSelectionButton);
+        chartFooter.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(chartStatus, javafx.scene.layout.Priority.ALWAYS);
+        // Wraps onto a second line when the dialog is narrow
+        javafx.scene.layout.FlowPane chartToolbar = new javafx.scene.layout.FlowPane(16, 6, leaderboardToggles,
+                rangeControls.controls());
+        chartToolbar.setAlignment(Pos.CENTER_LEFT);
+        chartToolbar.setPadding(new Insets(6, 8, 0, 0));
+        VBox chartContent = new VBox(4, chartToolbar, rangeControls.panRow(), chartContainer, chartFooter);
+        chartContent.setPadding(new Insets(0, 0, 4, 8));
+        VBox.setVgrow(chartContainer, javafx.scene.layout.Priority.ALWAYS);
+        Tab chartTab = new Tab("Rating History", totalPoints == 0
+                ? new StackPane(new Label("No rating history is available for these games."))
+                : chartContent);
+        Tab indicatorsTab = new Tab("Rating Indicators", indicatorsContent);
+        Tab desyncTab = new Tab("Replay Desyncs", buildReplayDesyncControls(dialog, player.getId(), featuredMod));
+        Tab thresholdsTab = new Tab("Indicator Thresholds", settingsGrid);
+
+        ObjectProperty<List<GamePlayerStatsFX>> swingWindowGames = new SimpleObjectProperty<>(List.of());
+        ObjectProperty<List<GamePlayerStatsFX>> selectedDropGames = new SimpleObjectProperty<>(List.of());
+        ObjectProperty<List<GamePlayerStatsFX>> reportedGames = new SimpleObjectProperty<>(List.of());
+        Map<String, ObjectProperty<List<GamePlayerStatsFX>>> coPlayerScopes = new LinkedHashMap<>();
+        coPlayerScopes.put(SCOPE_SELECTED, selectedGames);
+        coPlayerScopes.put(SCOPE_DROP, selectedDropGames);
+        coPlayerScopes.put(SCOPE_SWING, swingWindowGames);
+        coPlayerScopes.put(SCOPE_REPORTED, reportedGames);
+        coPlayerScopes.put(SCOPE_ALL, new SimpleObjectProperty<>(games));
+        CoPlayerView coPlayerView = buildCoPlayerTab(dialog, player, coPlayerScopes);
+        Tab coPlayersTab = new Tab("Co-Players", coPlayerView.content());
+        TabPane tabPane = new TabPane();
+        java.util.function.Consumer<String> checkCoPlayers = scopeName -> {
+            tabPane.getSelectionModel().select(coPlayersTab);
+            coPlayerView.analyze().accept(scopeName);
+        };
+        Tab swingTab = new Tab("Rating Swings", buildRatingSwingTab(games, swingWindowGames, selectedGames,
+                () -> checkCoPlayers.accept(SCOPE_SWING)));
+        // Select the games' points on the chart (all leaderboards of those games)
+        java.util.function.Consumer<List<GamePlayerStatsFX>> showOnChart = chosenGames -> {
+            Set<GamePlayerStatsFX> wanted = Collections.newSetFromMap(new IdentityHashMap<>());
+            wanted.addAll(chosenGames);
+            List<javafx.scene.Node> nodes = new ArrayList<>();
+            chartSelection.points().forEach((node, point) -> {
+                if (!point.afterGame() && wanted.contains(point.stats())) nodes.add(node);
+            });
+            chartSelection.replaceWith(nodes);
+            tabPane.getSelectionModel().select(chartTab);
+        };
+        Tab dropFlagsTab = new Tab("Drop Flags", buildDropFlagsTab(games, runAnalysis, showOnChart,
+                selectedDropGames, selectedGames, () -> checkCoPlayers.accept(SCOPE_DROP)));
+        Tab reportedTab = new Tab("Reported Games", buildReportedGamesTab(games, showOnChart,
+                reportedGames, selectedGames, () -> checkCoPlayers.accept(SCOPE_REPORTED)));
+        tabPane.getTabs().setAll(chartTab, indicatorsTab, reportedTab, dropFlagsTab, swingTab, coPlayersTab, desyncTab, thresholdsTab);
+        tabPane.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
+
+        String modName = featuredMod == null ? "All featured mods" : featuredMod.getDisplayName();
+        boolean partial = totalGames.isPresent() && totalGames.getAsLong() > games.size();
+        String range = days == null ? "all time" : String.format("last %,d days", days);
+        String loadedText = totalGames.isPresent()
+                ? String.format("%,d games in %s (%,d total)", games.size(), range, totalGames.getAsLong())
+                : String.format("%,d games in %s", games.size(), range);
+        Label scope = new Label(String.format("%s | %s | %,d with rating data", modName, loadedText, ratedGames.size()));
+        HBox header = new HBox(10, scope);
+        header.setAlignment(Pos.CENTER_LEFT);
+        if (partial) {
+            Button loadAll = new Button(String.format("Load all %,d games", totalGames.getAsLong()));
+            loadAll.setTooltip(new Tooltip("Reload the full history and reopen this analysis. "
+                    + "The Days to analyze field is not changed."));
+            loadAll.disableProperty().bind(openGameAnalysisButton.disableProperty());
+            loadAll.setOnAction(e -> loadGameAnalysis(player, featuredMod, null, dialog));
+            header.getChildren().add(loadAll);
+        }
+        VBox content = new VBox(8, header, tabPane);
+        VBox.setVgrow(tabPane, javafx.scene.layout.Priority.ALWAYS);
+        dialog.getDialogPane().setContent(content);
         dialog.getDialogPane().setPrefWidth(880);
-        dialog.getDialogPane().setPrefHeight(510);
+        dialog.getDialogPane().setPrefHeight(680);
         applyDialogStylesheet(dialog.getDialogPane());
-        dialog.showAndWait();
+        dialog.show();
+        return dialog;
     }
 
+    /** A rating chart point: the rating before {@code stats}' game, or after it for the series' final point. */
+    private record RatingChartPoint(GamePlayerStatsFX stats, LeaderboardRatingJournalFX journal, String leaderboard,
+                                    boolean afterGame) {
+    }
+
+    private static Integer displayedRating(Double mean, Double deviation) {
+        return mean == null || deviation == null ? null : (int) (mean - 3 * deviation);
+    }
+
+    private static String describeRatingChartPoint(RatingChartPoint point) {
+        GamePlayerStatsFX stats = point.stats();
+        GameFX game = stats.getGame();
+        Integer before = displayedRating(point.journal().getMeanBefore(), point.journal().getDeviationBefore());
+        Integer after = displayedRating(point.journal().getMeanAfter(), point.journal().getDeviationAfter());
+        OffsetDateTime time = gameTime(stats);
+        String map = game != null && game.getMapVersion() != null && game.getMapVersion().getMap() != null
+                ? game.getMapVersion().getMap().getDisplayName() : null;
+        StringBuilder text = new StringBuilder();
+        text.append("Game ").append(game == null ? "?" : game.getId());
+        if (time != null) text.append(" | ").append(time.atZoneSameInstant(ZoneId.systemDefault())
+                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")));
+        text.append(" | ").append(point.leaderboard());
+        if (before != null && after != null) {
+            text.append(String.format(" | %d → %d (%+d)", before, after, after - before));
+        }
+        if (game != null && game.getName() != null) text.append(" | ").append(game.getName());
+        if (map != null) text.append(" | ").append(map);
+        if (game != null && game.getValidity() != null && game.getValidity() != Validity.VALID) {
+            text.append(" | ").append(game.getValidity().name());
+        }
+        if (point.afterGame()) text.append(" | rating after the newest game");
+        return text.toString();
+    }
+
+    /** Leaderboard line colors, without red/green so the win/loss point colors stay readable on top of them. */
+    private static final String[] RATING_CHART_COLORS =
+            {"#5b9bd5", "#e0b84c", "#b38ee6", "#4fc3c7", "#d98cb3", "#9fa8b8", "#f0a35e", "#7f8fe0"};
+
+    private static void setSeriesVisible(XYChart.Series<Number, Number> series, boolean visible) {
+        if (series.getNode() != null) series.getNode().setVisible(visible);
+        for (XYChart.Data<Number, Number> data : series.getData()) {
+            if (data.getNode() != null) data.getNode().setVisible(visible);
+        }
+    }
+
+    /**
+     * Time window of the rating chart: date pickers, quick ranges and a slider that pans the window through the
+     * history. The rating axis always fits the visible leaderboards inside the window.
+     */
+    private static final class RatingChartRange {
+        private static final long DAY = 86400L;
+        private final LineChart<Number, Number> chart;
+        private final NumberAxis xAxis;
+        private final NumberAxis yAxis;
+        private final long fullMin;
+        private final long fullMax;
+        private final DatePicker fromPicker = new DatePicker();
+        private final DatePicker toPicker = new DatePicker();
+        private final Slider panSlider = new Slider();
+        private final HBox controls;
+        private final HBox panRow;
+        private final Label windowCount = new Label();
+        private boolean syncing;
+
+        RatingChartRange(LineChart<Number, Number> chart, NumberAxis xAxis, NumberAxis yAxis, long fullMin, long fullMax) {
+            this.chart = chart;
+            this.xAxis = xAxis;
+            this.yAxis = yAxis;
+            this.fullMin = fullMin;
+            this.fullMax = fullMax;
+            for (DatePicker picker : List.of(fromPicker, toPicker)) {
+                picker.setPrefWidth(125);
+                picker.valueProperty().addListener((obs, o, n) -> applyPickers());
+            }
+            HBox presets = new HBox(4);
+            for (Object[] preset : new Object[][]{{"7D", 7}, {"14D", 14}, {"1M", 30}, {"3M", 91}, {"6M", 182}, {"1Y", 365}, {"All", 0}}) {
+                Button button = new Button((String) preset[0]);
+                int days = (Integer) preset[1];
+                // Quick ranges end at the current window end, so they zoom out/in around what is being looked at
+                button.setOnAction(e -> {
+                    if (days == 0) showRange(fullMin, fullMax, true);
+                    else {
+                        long end = (long) xAxis.getUpperBound();
+                        showRange(Math.max(fullMin, end - days * DAY), end, true);
+                    }
+                });
+                presets.getChildren().add(button);
+            }
+            windowCount.setStyle("-fx-font-weight: bold;");
+            controls = new HBox(6, new Label("From"), fromPicker, new Label("to"), toPicker, presets, windowCount);
+            controls.setAlignment(Pos.CENTER_LEFT);
+
+            panSlider.setTooltip(new Tooltip("Slide the time window through the history"));
+            panSlider.getStyleClass().add("pan-slider");
+            HBox.setHgrow(panSlider, javafx.scene.layout.Priority.ALWAYS);
+            Label panHint = new Label();
+            panHint.textProperty().bind(Bindings.when(panSlider.disabledProperty())
+                    .then("Showing the full history: pick a shorter range (7D, 1M...) or drag-zoom to pan")
+                    .otherwise("Drag to move the window back or forward in time"));
+            panHint.setStyle("-fx-opacity: 0.75;");
+            panRow = new HBox(8, new Label("Time window"), panSlider, panHint);
+            panRow.setAlignment(Pos.CENTER_LEFT);
+            var css = RatingChartRange.class.getResource("/style/game-analysis.css");
+            if (css != null) panRow.getStylesheets().add(css.toExternalForm());
+            panSlider.valueProperty().addListener((obs, o, n) -> {
+                if (syncing) return;
+                long width = (long) (xAxis.getUpperBound() - xAxis.getLowerBound());
+                long start = n.longValue();
+                showRange(start, start + width, true);
+            });
+        }
+
+        HBox controls() {
+            return controls;
+        }
+
+        HBox panRow() {
+            return panRow;
+        }
+
+        private void applyPickers() {
+            if (syncing || fromPicker.getValue() == null || toPicker.getValue() == null) return;
+            ZoneId zone = ZoneId.systemDefault();
+            long from = fromPicker.getValue().atStartOfDay(zone).toEpochSecond();
+            long to = toPicker.getValue().plusDays(1).atStartOfDay(zone).toEpochSecond();
+            if (to > from && from < fullMax && to > fullMin) {
+                showRange(from, to, true);
+            } else {
+                // No overlap with the loaded history: put the pickers back on the shown range
+                showRange((long) xAxis.getLowerBound(), (long) xAxis.getUpperBound(), false);
+            }
+        }
+
+        /** Shows [from, to]; {@code fitY} false keeps the rating range the caller sets (drag zoom). */
+        void showRange(long from, long to, boolean fitY) {
+            from = Math.min(Math.max(fullMin, from), fullMax);
+            to = Math.min(fullMax, Math.max(to, from + 3600));
+            if (to - from < 3600) from = Math.max(fullMin, to - 3600);
+            long width = to - from;
+            xAxis.setLowerBound(from);
+            xAxis.setUpperBound(to);
+            xAxis.setTickUnit(width >= 3 * DAY ? Math.max(DAY, (width / 8 / DAY) * DAY) : Math.max(3600L, width / 8));
+            syncing = true;
+            try {
+                ZoneId zone = ZoneId.systemDefault();
+                fromPicker.setValue(Instant.ofEpochSecond(from).atZone(zone).toLocalDate());
+                toPicker.setValue(Instant.ofEpochSecond(to).atZone(zone).toLocalDate());
+                long panRange = (fullMax - fullMin) - width;
+                panSlider.setDisable(panRange <= 0);
+                panSlider.setMin(fullMin);
+                panSlider.setMax(Math.max(fullMin, fullMax - width));
+                panSlider.setValue(from);
+            } finally {
+                syncing = false;
+            }
+            if (fitY) fitY();
+            else updateWindowCount();
+        }
+
+        /** Games of the shown leaderboards inside the time window, against all games on the chart. */
+        private void updateWindowCount() {
+            double lower = xAxis.getLowerBound();
+            double upper = xAxis.getUpperBound();
+            // A game rated on several shown leaderboards has a point on each; count it once
+            Set<Object> inWindow = new HashSet<>();
+            Set<Object> onChart = new HashSet<>();
+            for (XYChart.Series<Number, Number> series : chart.getData()) {
+                if (series.getNode() != null && !series.getNode().isVisible()) continue;
+                for (XYChart.Data<Number, Number> data : series.getData()) {
+                    Object game = data;
+                    if (data.getExtraValue() instanceof RatingChartPoint point) {
+                        if (point.afterGame()) continue;
+                        String gameId = gameIdOf(point);
+                        game = gameId != null ? gameId : point.stats();
+                    }
+                    onChart.add(game);
+                    double x = data.getXValue().doubleValue();
+                    if (x >= lower && x <= upper) inWindow.add(game);
+                }
+            }
+            windowCount.setText(String.format("%,d of %,d games in view", inWindow.size(), onChart.size()));
+        }
+
+        /** Fits the rating axis to the visible leaderboards' points inside the time window. */
+        void fitY() {
+            updateWindowCount();
+            double lower = xAxis.getLowerBound();
+            double upper = xAxis.getUpperBound();
+            double min = Double.MAX_VALUE;
+            double max = -Double.MAX_VALUE;
+            for (XYChart.Series<Number, Number> series : chart.getData()) {
+                if (series.getNode() != null && !series.getNode().isVisible()) continue;
+                for (XYChart.Data<Number, Number> data : series.getData()) {
+                    double x = data.getXValue().doubleValue();
+                    if (x < lower || x > upper) continue;
+                    min = Math.min(min, data.getYValue().doubleValue());
+                    max = Math.max(max, data.getYValue().doubleValue());
+                }
+            }
+            if (min > max) return; // nothing visible: keep the current rating range
+            double pad = Math.max(10, (max - min) * 0.05);
+            yAxis.setLowerBound(Math.floor(min - pad));
+            yAxis.setUpperBound(Math.ceil(max + pad));
+            yAxis.setTickUnit(Math.max(1, Math.round((max - min + 2 * pad) / 10)));
+        }
+    }
+
+    /**
+     * Crosshair over the plot area with the date/time under the cursor on the time axis and the rating on the
+     * rating axis, so the position stays readable while panning or drag-zooming.
+     */
+    private static void installRatingChartCrosshair(LineChart<Number, Number> chart, NumberAxis xAxis, NumberAxis yAxis,
+                                                    Pane overlay) {
+        javafx.scene.shape.Line vertical = new javafx.scene.shape.Line();
+        javafx.scene.shape.Line horizontal = new javafx.scene.shape.Line();
+        for (javafx.scene.shape.Line line : List.of(vertical, horizontal)) {
+            line.setStroke(Color.web("#ffffff", 0.45));
+            line.getStrokeDashArray().setAll(4.0, 4.0);
+            line.setMouseTransparent(true);
+        }
+        String tagStyle = "-fx-background-color: #2b5d8f; -fx-text-fill: white; -fx-padding: 1 5 1 5; "
+                + "-fx-background-radius: 3; -fx-font-size: 11px;";
+        Label dateTag = new Label();
+        Label ratingTag = new Label();
+        dateTag.setStyle(tagStyle);
+        ratingTag.setStyle(tagStyle);
+        dateTag.setMouseTransparent(true);
+        ratingTag.setMouseTransparent(true);
+        List<javafx.scene.Node> parts = List.of(vertical, horizontal, dateTag, ratingTag);
+        parts.forEach(part -> part.setVisible(false));
+        overlay.getChildren().addAll(parts);
+        DateTimeFormatter tagFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+
+        javafx.event.EventHandler<javafx.scene.input.MouseEvent> track = e -> {
+            Point2D onX = xAxis.sceneToLocal(e.getSceneX(), e.getSceneY());
+            Point2D onY = yAxis.sceneToLocal(e.getSceneX(), e.getSceneY());
+            boolean inPlot = onX.getX() >= 0 && onX.getX() <= xAxis.getWidth()
+                    && onY.getY() >= 0 && onY.getY() <= yAxis.getHeight();
+            parts.forEach(part -> part.setVisible(inPlot));
+            if (!inPlot) return;
+            // Plot edges in chart (= overlay) coordinates
+            Point2D plotTopLeft = chart.sceneToLocal(xAxis.localToScene(0, 0).getX(), yAxis.localToScene(0, 0).getY());
+            double left = plotTopLeft.getX();
+            double top = plotTopLeft.getY();
+            double right = left + xAxis.getWidth();
+            double bottom = top + yAxis.getHeight();
+            Point2D mouse = chart.sceneToLocal(e.getSceneX(), e.getSceneY());
+            vertical.setStartX(mouse.getX());
+            vertical.setEndX(mouse.getX());
+            vertical.setStartY(top);
+            vertical.setEndY(bottom);
+            horizontal.setStartX(left);
+            horizontal.setEndX(right);
+            horizontal.setStartY(mouse.getY());
+            horizontal.setEndY(mouse.getY());
+
+            long epoch = xAxis.getValueForDisplay(onX.getX()).longValue();
+            double rating = yAxis.getValueForDisplay(onY.getY()).doubleValue();
+            dateTag.setText(Instant.ofEpochSecond(epoch).atZone(ZoneId.systemDefault()).format(tagFormat));
+            ratingTag.setText(String.valueOf(Math.round(rating)));
+            dateTag.autosize();
+            ratingTag.autosize();
+            // Date sits on the time axis line, rating on the rating axis line; both stay inside the plot
+            dateTag.relocate(Math.max(left, Math.min(right - dateTag.getWidth(), mouse.getX() - dateTag.getWidth() / 2)),
+                    bottom - dateTag.getHeight());
+            ratingTag.relocate(left, Math.max(top, Math.min(bottom - ratingTag.getHeight(),
+                    mouse.getY() - ratingTag.getHeight() / 2)));
+        };
+        // Filters, so the readout keeps following over the point symbols and during drag-zoom
+        chart.addEventFilter(javafx.scene.input.MouseEvent.MOUSE_MOVED, track);
+        chart.addEventFilter(javafx.scene.input.MouseEvent.MOUSE_DRAGGED, track);
+        chart.addEventFilter(javafx.scene.input.MouseEvent.MOUSE_EXITED, e -> {
+            if (e.getTarget() == chart) parts.forEach(part -> part.setVisible(false));
+        });
+    }
+
+    /** Copies an image of {@code pane} to the clipboard at the screen's output scale, for pasting into forum posts. */
+    private static void copyWindowScreenshot(javafx.scene.layout.Region pane, Button feedbackButton, String label) {
+        javafx.scene.SnapshotParameters params = new javafx.scene.SnapshotParameters();
+        javafx.stage.Window window = pane.getScene() == null ? null : pane.getScene().getWindow();
+        double scale = window == null ? 1 : Math.max(1, window.getOutputScaleX());
+        params.setTransform(javafx.scene.transform.Transform.scale(scale, scale));
+        WritableImage image = pane.snapshot(params, null);
+        ClipboardContent content = new ClipboardContent();
+        content.putImage(image);
+        boolean copied = Clipboard.getSystemClipboard().setContent(content);
+        if (!copied) log.warn("Clipboard did not accept the analysis screenshot");
+
+        feedbackButton.setText(copied ? "Copied" : "Copy failed");
+        Timeline restore = new Timeline(new KeyFrame(javafx.util.Duration.seconds(1.5),
+                e -> feedbackButton.setText(label)));
+        restore.play();
+    }
+
+    private static void copyToClipboard(String text) {
+        ClipboardContent clipboardContent = new ClipboardContent();
+        clipboardContent.putString(text);
+        Clipboard.getSystemClipboard().setContent(clipboardContent);
+    }
+
+    private static String gameIdOf(RatingChartPoint point) {
+        return point.stats().getGame() == null ? null : point.stats().getGame().getId();
+    }
+
+    /** Points the moderator picked on the rating chart (Ctrl+click, Shift+drag), highlighted with a white ring. */
+    private static final class RatingChartSelection {
+        private static final String SELECTED_CLASS = "rating-point-selected";
+        private final Map<javafx.scene.Node, RatingChartPoint> points = new LinkedHashMap<>();
+        private final Set<javafx.scene.Node> selected = new LinkedHashSet<>();
+        private final IntegerProperty selectedGameCount = new SimpleIntegerProperty();
+
+        void register(javafx.scene.Node node, RatingChartPoint point, String resultClass) {
+            points.put(node, point);
+            node.getStyleClass().add("rating-point");
+            if (resultClass != null) node.getStyleClass().add(resultClass);
+        }
+
+        Map<javafx.scene.Node, RatingChartPoint> points() {
+            return points;
+        }
+
+        boolean isSelected(javafx.scene.Node node) {
+            return selected.contains(node);
+        }
+
+        void setSelected(javafx.scene.Node node, boolean select) {
+            if (mark(node, select)) publishCount();
+        }
+
+        /** Adds the nodes and publishes the new count once. */
+        void select(Collection<javafx.scene.Node> nodes) {
+            boolean changed = false;
+            for (javafx.scene.Node node : nodes) changed |= mark(node, true);
+            if (changed) publishCount();
+        }
+
+        /** Selects exactly the nodes and publishes the new count once. */
+        void replaceWith(Collection<javafx.scene.Node> nodes) {
+            Set<javafx.scene.Node> wanted = new HashSet<>(nodes);
+            boolean changed = false;
+            for (javafx.scene.Node node : new ArrayList<>(selected)) {
+                if (!wanted.contains(node)) changed |= mark(node, false);
+            }
+            for (javafx.scene.Node node : nodes) changed |= mark(node, true);
+            if (changed) publishCount();
+        }
+
+        void clear() {
+            replaceWith(List.of());
+        }
+
+        private boolean mark(javafx.scene.Node node, boolean select) {
+            if (!points.containsKey(node) || (select ? !selected.add(node) : !selected.remove(node))) return false;
+            if (select) node.getStyleClass().add(SELECTED_CLASS);
+            else node.getStyleClass().remove(SELECTED_CLASS);
+            return true;
+        }
+
+        private void publishCount() {
+            selectedGameCount.set(selectedGameIds().size());
+        }
+
+        /** Distinct game ids of the selected points, oldest game first. */
+        List<String> selectedGameIds() {
+            return selected.stream()
+                    .map(points::get)
+                    .sorted(Comparator.comparing((RatingChartPoint p) -> gameTime(p.stats()),
+                            Comparator.nullsLast(Comparator.naturalOrder())))
+                    .map(UserManagementController::gameIdOf)
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .toList();
+        }
+
+        IntegerProperty selectedGameCountProperty() {
+            return selectedGameCount;
+        }
+
+        /** Distinct games of the selected points, oldest first. */
+        List<GamePlayerStatsFX> selectedGames() {
+            Set<GamePlayerStatsFX> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+            return selected.stream()
+                    .map(points::get)
+                    .map(RatingChartPoint::stats)
+                    .filter(seen::add)
+                    .sorted(Comparator.comparing(UserManagementController::gameTime,
+                            Comparator.nullsLast(Comparator.naturalOrder())))
+                    .toList();
+        }
+    }
+
+    private record RatingChartContext(Label status, String idleHint, BooleanProperty replayStarting,
+                                      RatingChartSelection selection, Tooltip hoverTip) {
+    }
+
+    private ContextMenu ratingChartSelectionMenu(RatingChartSelection selection) {
+        int count = selection.selectedGameCountProperty().get();
+        MenuItem copySelected = new MenuItem(String.format("Copy %d Selected Game IDs", count));
+        copySelected.setDisable(count == 0);
+        copySelected.setOnAction(e -> copyToClipboard(String.join(", ", selection.selectedGameIds())));
+        MenuItem clear = new MenuItem("Clear Selection");
+        clear.setDisable(count == 0);
+        clear.setOnAction(e -> selection.clear());
+        return new ContextMenu(copySelected, clear);
+    }
+
+    private void decorateRatingChartPoint(javafx.scene.Node node, RatingChartPoint point, RatingChartContext context) {
+        Integer before = displayedRating(point.journal().getMeanBefore(), point.journal().getDeviationBefore());
+        Integer after = displayedRating(point.journal().getMeanAfter(), point.journal().getDeviationAfter());
+        String resultClass = point.afterGame() || before == null || after == null || before.equals(after) ? null
+                : after > before ? "rating-point-win" : "rating-point-loss";
+        context.selection().register(node, point, resultClass);
+        node.setCursor(javafx.scene.Cursor.HAND);
+        Label status = context.status();
+        // One tooltip for the whole chart, text built on hover: a Tooltip per point makes large histories freeze
+        node.setOnMouseEntered(e -> {
+            node.setScaleX(2);
+            node.setScaleY(2);
+            node.toFront();
+            String description = describeRatingChartPoint(point);
+            if (!context.replayStarting().get()) status.setText(description);
+            context.hoverTip().setText(description.replace(" | ", "\n")
+                    + "\nClick: start replay | Ctrl+click: select | Right-click: menu");
+            context.hoverTip().show(node, e.getScreenX() + 14, e.getScreenY() + 14);
+        });
+        node.setOnMouseExited(e -> {
+            node.setScaleX(1);
+            node.setScaleY(1);
+            context.hoverTip().hide();
+            if (!context.replayStarting().get()) status.setText(context.idleHint());
+        });
+        // Keep clicks on points from starting the drag-zoom selection or resetting the zoom
+        node.setOnMousePressed(javafx.event.Event::consume);
+        node.setOnMouseReleased(javafx.event.Event::consume);
+        node.setOnMouseClicked(e -> {
+            e.consume();
+            if (e.getButton() != javafx.scene.input.MouseButton.PRIMARY || e.getClickCount() != 1) return;
+            if (e.isShortcutDown()) {
+                context.selection().setSelected(node, !context.selection().isSelected(node));
+            } else {
+                startReplayOf(point.stats(), status.textProperty(), context.idleHint(), context.replayStarting());
+            }
+        });
+        node.setOnContextMenuRequested(e -> {
+            e.consume();
+            String gameId = gameIdOf(point);
+            MenuItem start = new MenuItem("Start Replay " + (gameId == null ? "" : gameId));
+            start.setDisable(gameId == null || context.replayStarting().get());
+            start.setOnAction(a -> startReplayOf(point.stats(), status.textProperty(), context.idleHint(),
+                    context.replayStarting()));
+            MenuItem copyId = new MenuItem("Copy Game ID");
+            copyId.setDisable(gameId == null);
+            copyId.setOnAction(a -> copyToClipboard(gameId));
+            boolean selected = context.selection().isSelected(node);
+            MenuItem toggle = new MenuItem(selected ? "Remove from Selection" : "Add to Selection");
+            toggle.setOnAction(a -> context.selection().setSelected(node, !selected));
+            ContextMenu menu = ratingChartSelectionMenu(context.selection());
+            menu.getItems().addAll(0, List.of(start, copyId, toggle, new SeparatorMenuItem()));
+            menu.show(node, e.getScreenX(), e.getScreenY());
+        });
+    }
+
+    // Co-Players game sources: each tab fills its own, so they never overwrite each other
+    private static final String SCOPE_SELECTED = "Selected games";
+    private static final String SCOPE_DROP = "Selected drop (Drop Flags)";
+    private static final String SCOPE_SWING = "Rating swing (Rating Swings)";
+    private static final String SCOPE_REPORTED = "Reported games";
+    private static final String SCOPE_ALL = "All loaded games";
+    private static final Map<String, String> SCOPE_HINTS = Map.of(
+            SCOPE_SELECTED, "Empty: select games in any game list (Ctrl/Shift+click) or on the chart (Ctrl+click, Shift+drag).",
+            SCOPE_DROP, "Empty: select a drop on the Drop Flags tab.",
+            SCOPE_SWING, "Empty: the Rating Swings tab found no swing with its settings.",
+            SCOPE_REPORTED, "Empty: paste game IDs on the Reported Games tab and press Analyze.",
+            SCOPE_ALL, "No games loaded.");
+
+    private record CoPlayerView(VBox content, java.util.function.Consumer<String> analyze) {
+    }
+
+    /**
+     * Rating points per leaderboard, oldest game first. Ratings of different leaderboards are not comparable, and a
+     * game can carry a rating journal for several leaderboards, so every journal is used, not only the first.
+     */
+    private static Map<String, List<GameHistoryPatterns.RatingPoint<GamePlayerStatsFX>>> ratingPointsByLeaderboard(
+            List<GamePlayerStatsFX> newestFirst) {
+        List<GamePlayerStatsFX> chronological = new ArrayList<>(newestFirst);
+        Collections.reverse(chronological);
+        Map<String, List<GameHistoryPatterns.RatingPoint<GamePlayerStatsFX>>> byLeaderboard = new LinkedHashMap<>();
+        for (GamePlayerStatsFX g : chronological) {
+            for (LeaderboardRatingJournalFX journal : g.getLeaderboardRatingJournals()) {
+                Integer before = displayedRating(journal.getMeanBefore(), journal.getDeviationBefore());
+                Integer after = displayedRating(journal.getMeanAfter(), journal.getDeviationAfter());
+                if (before == null || after == null) continue;
+                byLeaderboard.computeIfAbsent(leaderboardName(journal.getLeaderboard()), k -> new ArrayList<>())
+                        .add(new GameHistoryPatterns.RatingPoint<>(g, before, after, gameTime(g)));
+            }
+        }
+        // Swing windows are measured on gameTime (score time), so order by it too; the sort is stable on ties
+        byLeaderboard.values().forEach(points -> points.sort(Comparator.comparing(
+                GameHistoryPatterns.RatingPoint::time, Comparator.nullsFirst(Comparator.naturalOrder()))));
+        return byLeaderboard;
+    }
+
+    private static Duration gameDuration(GamePlayerStatsFX stats) {
+        GameFX game = stats.getGame();
+        return game == null || game.getStartTime() == null || game.getEndTime() == null
+                ? null : Duration.between(game.getStartTime(), game.getEndTime());
+    }
+
+    /** A flagged drop with the signals that make it worth a closer look. */
+    private record DropFlag(String leaderboard, GameHistoryPatterns.DropEpisode<GamePlayerStatsFX> episode,
+                            List<GamePlayerStatsFX> games, int wins, int losses, int shortLosses, int invalid,
+                            List<String> signals) {
+        int drop() {
+            return -episode.swing().change();
+        }
+    }
+
+    /** Drop episodes over all leaderboards with the current Drop Flags settings, most suspicious first. */
+    private List<DropFlag> computeDropFlags(List<GamePlayerStatsFX> newestFirst) {
+        LocalPreferences.TabUserManagement prefs = localPreferences.getTabUserManagement();
+        int shortMinutes = prefs.getDropFlagShortGameMinutes();
+        List<DropFlag> flags = new ArrayList<>();
+        ratingPointsByLeaderboard(newestFirst).forEach((leaderboard, points) -> {
+            for (var episode : GameHistoryPatterns.dropEpisodes(points, prefs.getDropFlagMinPoints(),
+                    prefs.getDropFlagMaxGames(), null)) {
+                List<GameHistoryPatterns.RatingPoint<GamePlayerStatsFX>> pts = episode.swing().points();
+                List<GamePlayerStatsFX> games = pts.stream().map(GameHistoryPatterns.RatingPoint::item).toList();
+                int wins = (int) pts.stream().filter(p -> p.after() > p.before()).count();
+                List<GamePlayerStatsFX> lostGames = pts.stream().filter(p -> p.after() < p.before())
+                        .map(GameHistoryPatterns.RatingPoint::item).toList();
+                int shortLosses = (int) lostGames.stream().map(UserManagementController::gameDuration)
+                        .filter(d -> d != null && d.toMinutes() < shortMinutes).count();
+                int invalid = (int) games.stream().filter(g -> g.getGame() != null && g.getGame().getValidity() != null
+                        && g.getGame().getValidity() != Validity.VALID).count();
+                int drop = -episode.swing().change();
+                List<String> signals = new ArrayList<>();
+                if (games.size() >= 5 && lostGames.size() >= 0.8 * games.size()) {
+                    signals.add(String.format("%.0f%% losses", 100.0 * lostGames.size() / games.size()));
+                }
+                if (!lostGames.isEmpty() && shortLosses >= Math.max(2, 0.3 * lostGames.size())) {
+                    signals.add(shortLosses + " losses under " + shortMinutes + " min");
+                }
+                if (invalid >= Math.max(2, 0.3 * games.size())) {
+                    signals.add(invalid + " invalid games");
+                }
+                if (episode.rebound() != null && episode.rebound() >= 0.5 * drop) {
+                    signals.add("rebounds +" + episode.rebound());
+                }
+                flags.add(new DropFlag(leaderboard, episode, games, wins, lostGames.size(), shortLosses, invalid, signals));
+            }
+        });
+        flags.sort(Comparator.comparingInt((DropFlag f) -> f.signals().size()).reversed()
+                .thenComparing(Comparator.comparingInt(DropFlag::drop).reversed()));
+        return flags;
+    }
+
+    private VBox buildDropFlagsTab(List<GamePlayerStatsFX> newestFirst, Runnable onSettingsChanged,
+                                   java.util.function.Consumer<List<GamePlayerStatsFX>> showOnChart,
+                                   ObjectProperty<List<GamePlayerStatsFX>> selectedDropGames,
+                                   ObjectProperty<List<GamePlayerStatsFX>> selectedGames,
+                                   Runnable checkCoPlayers) {
+        LocalPreferences.TabUserManagement prefs = localPreferences.getTabUserManagement();
+        Spinner<Integer> minPoints = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(
+                10, 2000, prefs.getDropFlagMinPoints(), 10));
+        Spinner<Integer> maxGames = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(
+                2, 1000, prefs.getDropFlagMaxGames(), 5));
+        Spinner<Integer> shortMinutes = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(
+                1, 60, prefs.getDropFlagShortGameMinutes(), 1));
+        for (Spinner<Integer> sp : List.of(minPoints, maxGames, shortMinutes)) {
+            sp.setEditable(true);
+            sp.setPrefWidth(85);
+        }
+        HBox controls = new HBox(8, new Label("Flag drops of at least"), minPoints, new Label("points within"),
+                maxGames, new Label("games | short game under"), shortMinutes, new Label("min"));
+        controls.setAlignment(Pos.CENTER_LEFT);
+
+        DateTimeFormatter dateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+        TableView<DropFlag> flagTable = new TableView<>();
+        flagTable.setPlaceholder(new Label("No drops above the threshold."));
+        flagTable.setPrefHeight(200);
+        flagTable.getColumns().addAll(List.of(
+                dropFlagColumn("Leaderboard", 110, DropFlag::leaderboard),
+                dropFlagColumn("Period", 170, f -> {
+                    OffsetDateTime from = f.episode().swing().points().getFirst().time();
+                    OffsetDateTime to = f.episode().swing().points().getLast().time();
+                    return (from == null ? "?" : from.format(dateFormat)) + " → " + (to == null ? "?" : to.format(dateFormat));
+                }),
+                dropFlagColumn("Rating", 95, f -> f.episode().swing().startRating() + " → " + f.episode().swing().endRating()),
+                dropFlagColumn("Drop", 55, f -> "-" + f.drop()),
+                dropFlagColumn("Games", 55, f -> String.valueOf(f.games().size())),
+                dropFlagColumn("W-L", 55, f -> f.wins() + "-" + f.losses()),
+                dropFlagColumn("Short losses", 85, f -> String.valueOf(f.shortLosses())),
+                dropFlagColumn("Invalid", 60, f -> String.valueOf(f.invalid())),
+                dropFlagColumn("Rebound", 65, f -> f.episode().rebound() == null ? "-" : String.format("%+d", f.episode().rebound())),
+                dropFlagColumn("Signals", 260, f -> f.signals().isEmpty() ? "none" : String.join(", ", f.signals()))));
+        sortNumerically(flagTable, "Rating", "Drop", "Games", "W-L", "Short losses", "Invalid", "Rebound");
+        flagTable.setRowFactory(tv -> new TableRow<>() {
+            @Override
+            protected void updateItem(DropFlag item, boolean empty) {
+                super.updateItem(item, empty);
+                setStyle(!empty && item != null && !item.signals().isEmpty() ? "-fx-font-weight: bold;" : "");
+            }
+        });
+
+        TableView<GamePlayerStatsFX> games = buildIndicatorGamesTable();
+        games.setPlaceholder(new Label("Select a flagged drop to list its games."));
+        flagTable.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> {
+            games.getItems().setAll(n == null ? List.of() : n.games());
+            selectedDropGames.set(n == null ? List.of() : n.games());
+        });
+        Button showOnChartButton = new Button("Show on Chart");
+        Button coPlayersButton = new Button("Check Co-Players");
+        showOnChartButton.disableProperty().bind(flagTable.getSelectionModel().selectedItemProperty().isNull());
+        coPlayersButton.disableProperty().bind(flagTable.getSelectionModel().selectedItemProperty().isNull());
+        showOnChartButton.setOnAction(e -> showOnChart.accept(flagTable.getSelectionModel().getSelectedItem().games()));
+        coPlayersButton.setOnAction(e -> checkCoPlayers.run());
+        HBox actions = new HBox(8, buildGameTableActions(games, selectedGames), showOnChartButton, coPlayersButton);
+        actions.setAlignment(Pos.CENTER_LEFT);
+
+        Label summary = new Label();
+        Runnable recompute = () -> {
+            List<DropFlag> flags = computeDropFlags(newestFirst);
+            flagTable.getItems().setAll(flags);
+            long withSignals = flags.stream().filter(f -> !f.signals().isEmpty()).count();
+            summary.setText(String.format("%d drops found, %d with signals (bold). Signals: 80%%+ losses, "
+                    + "30%%+ short losses, 30%%+ invalid games, or a rebound of half the drop within the window.",
+                    flags.size(), withSignals));
+            if (!flags.isEmpty()) flagTable.getSelectionModel().selectFirst();
+        };
+        minPoints.valueProperty().addListener((obs, o, n) -> { prefs.setDropFlagMinPoints(n); recompute.run(); onSettingsChanged.run(); });
+        maxGames.valueProperty().addListener((obs, o, n) -> { prefs.setDropFlagMaxGames(n); recompute.run(); onSettingsChanged.run(); });
+        shortMinutes.valueProperty().addListener((obs, o, n) -> { prefs.setDropFlagShortGameMinutes(n); recompute.run(); onSettingsChanged.run(); });
+        recompute.run();
+        summary.setWrapText(true);
+
+        VBox content = new VBox(8, controls, summary, flagTable, actions, games);
+        content.setPadding(new Insets(12));
+        VBox.setVgrow(flagTable, javafx.scene.layout.Priority.ALWAYS);
+        VBox.setVgrow(games, javafx.scene.layout.Priority.ALWAYS);
+        return content;
+    }
+
+    /** Cell values are formatted text; sort the named columns by number instead of alphabetically. */
+    @SuppressWarnings("unchecked")
+    private static void sortNumerically(TableView<?> table, String... columnTitles) {
+        Set<String> titles = Set.of(columnTitles);
+        for (TableColumn<?, ?> column : table.getColumns()) {
+            if (titles.contains(column.getText())) {
+                ((TableColumn<?, String>) column).setComparator(GameHistoryPatterns.NUMERIC_TEXT_ORDER);
+            }
+        }
+    }
+
+    /**
+     * Reported Games: paste the game ids from a report and see each game in the context of the history (drop it belongs
+     * to, how big the loss was compared to all others, that day's session) before watching replays.
+     */
+    private VBox buildReportedGamesTab(List<GamePlayerStatsFX> newestFirst,
+                                       java.util.function.Consumer<List<GamePlayerStatsFX>> showOnChart,
+                                       ObjectProperty<List<GamePlayerStatsFX>> reportedGames,
+                                       ObjectProperty<List<GamePlayerStatsFX>> selectedGames,
+                                       Runnable checkCoPlayers) {
+        TextField idsField = new TextField();
+        idsField.setPromptText("Game IDs from the report, e.g. #27741211 #27775170 27775261");
+        HBox.setHgrow(idsField, javafx.scene.layout.Priority.ALWAYS);
+        Button analyzeButton = new Button("Analyze");
+        analyzeButton.setMinWidth(Region.USE_PREF_SIZE);
+        HBox inputRow = new HBox(8, new Label("Reported games"), idsField, analyzeButton);
+        inputRow.setAlignment(Pos.CENTER_LEFT);
+
+        TextArea details = new TextArea();
+        details.setEditable(false);
+        details.setWrapText(false);
+        details.setStyle("-fx-font-family: monospace; -fx-font-size: 12;");
+        details.setPrefHeight(220);
+
+        TableView<GamePlayerStatsFX> table = buildIndicatorGamesTable();
+        table.setPlaceholder(new Label("Paste game IDs and press Analyze."));
+        Button showOnChartButton = new Button("Show on Chart");
+        Button coPlayersButton = new Button("Check Shared Players");
+        showOnChartButton.disableProperty().bind(Bindings.isEmpty(table.getItems()));
+        coPlayersButton.disableProperty().bind(Bindings.isEmpty(table.getItems()));
+        showOnChartButton.setOnAction(e -> showOnChart.accept(List.copyOf(table.getItems())));
+        coPlayersButton.setOnAction(e -> checkCoPlayers.run());
+        HBox actions = new HBox(8, buildGameTableActions(table, selectedGames), showOnChartButton, coPlayersButton);
+        actions.setAlignment(Pos.CENTER_LEFT);
+
+        Map<String, GamePlayerStatsFX> byId = new HashMap<>();
+        for (GamePlayerStatsFX g : newestFirst) {
+            if (g.getGame() != null && g.getGame().getId() != null) byId.putIfAbsent(g.getGame().getId(), g);
+        }
+        DateTimeFormatter timeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+        DateTimeFormatter dateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+
+        Runnable analyze = () -> {
+            List<String> ids = GameHistoryPatterns.parseGameIds(idsField.getText());
+            if (ids.isEmpty()) {
+                details.setText("No game IDs found in the text.");
+                table.getItems().clear();
+                reportedGames.set(List.of());
+                return;
+            }
+            // All rated losses, biggest first, to rank each reported loss against the player's normal losses
+            List<Integer> allLosses = newestFirst.stream()
+                    .map(GamePlayerStatsFX::getRatingChange).filter(Objects::nonNull)
+                    .map(Number::intValue).filter(c -> c < 0).sorted().toList();
+            List<DropFlag> dropFlags = computeDropFlags(newestFirst);
+
+            StringBuilder text = new StringBuilder();
+            List<GamePlayerStatsFX> found = new ArrayList<>();
+            for (String id : ids) {
+                GamePlayerStatsFX g = byId.get(id);
+                if (g == null) {
+                    text.append(String.format("%s  NOT IN THE LOADED GAMES (raise the game count or check the player)%n%n", id));
+                    continue;
+                }
+                found.add(g);
+                GameFX game = g.getGame();
+                OffsetDateTime time = gameTime(g);
+                Number change = g.getRatingChange();
+                Duration duration = gameDuration(g);
+                text.append(String.format("%s  %s | %s | %s | %s | %s%n", id,
+                        time == null ? "?" : time.format(timeFormat),
+                        change == null ? "unrated" : String.format("%+d (%d → %d)", change.intValue(), g.getBeforeRating(), g.getAfterRating()),
+                        duration == null ? "length ?" : String.format("%d:%02d", duration.toMinutes(), duration.toSecondsPart()),
+                        game.getValidity() == null ? "?" : game.getValidity().name(),
+                        game.getName() == null ? "" : game.getName()));
+                if (change != null && change.intValue() < 0) {
+                    long bigger = allLosses.stream().filter(c -> c < change.intValue()).count();
+                    double median = allLosses.isEmpty() ? 0 : allLosses.get(allLosses.size() / 2);
+                    text.append(String.format("    Loss size: #%d of %d rated losses (typical loss %.0f)%n",
+                            bigger + 1, allLosses.size(), median));
+                }
+                if (duration != null && duration.toMinutes() < localPreferences.getTabUserManagement().getDropFlagShortGameMinutes()) {
+                    text.append("    Short game: ended early, check for leaving or not playing\n");
+                }
+                dropFlags.stream().filter(f -> f.games().contains(g)).findFirst().ifPresentOrElse(f -> text.append(String.format(
+                                "    In flagged drop: %s %s → %s, %d → %d (-%d) over %d games, %s%n",
+                                f.leaderboard(),
+                                f.episode().swing().points().getFirst().time() == null ? "?" : f.episode().swing().points().getFirst().time().format(dateFormat),
+                                f.episode().swing().points().getLast().time() == null ? "?" : f.episode().swing().points().getLast().time().format(dateFormat),
+                                f.episode().swing().startRating(), f.episode().swing().endRating(), f.drop(), f.games().size(),
+                                f.signals().isEmpty() ? "no warning signs" : "signs: " + String.join(", ", f.signals()))),
+                        () -> text.append("    Not part of a flagged drop\n"));
+                if (time != null) {
+                    // The rest of that day's session shows whether the loss was part of a run
+                    List<GamePlayerStatsFX> sameDay = newestFirst.stream().filter(o -> {
+                        OffsetDateTime t = gameTime(o);
+                        return t != null && t.toLocalDate().equals(time.toLocalDate());
+                    }).toList();
+                    long dayWins = sameDay.stream().filter(o -> o.getRatingChange() != null && o.getRatingChange().intValue() > 0).count();
+                    long dayLosses = sameDay.stream().filter(o -> o.getRatingChange() != null && o.getRatingChange().intValue() < 0).count();
+                    int dayChange = sameDay.stream().filter(o -> o.getRatingChange() != null).mapToInt(o -> o.getRatingChange().intValue()).sum();
+                    text.append(String.format("    That day: %d games, %d-%d, %+d rating%n", sameDay.size(), dayWins, dayLosses, dayChange));
+                }
+                text.append('\n');
+            }
+            if (found.size() > 1) {
+                text.append(String.format("%d of %d reported games found. Next: Check Shared Players for someone in all of "
+                        + "them (Share = 100%%), then watch the replays.%n", found.size(), ids.size()));
+            }
+            details.setText(text.toString());
+            table.getItems().setAll(found);
+            reportedGames.set(List.copyOf(found));
+        };
+        analyzeButton.setOnAction(e -> analyze.run());
+        idsField.setOnAction(e -> analyze.run());
+
+        VBox content = new VBox(8, inputRow, details, actions, table);
+        content.setPadding(new Insets(12));
+        VBox.setVgrow(details, javafx.scene.layout.Priority.ALWAYS);
+        VBox.setVgrow(table, javafx.scene.layout.Priority.ALWAYS);
+        return content;
+    }
+
+    private static TableColumn<DropFlag, String> dropFlagColumn(String title, double width,
+                                                                java.util.function.Function<DropFlag, String> value) {
+        TableColumn<DropFlag, String> column = new TableColumn<>(title);
+        column.setCellValueFactory(d -> new SimpleStringProperty(value.apply(d.getValue())));
+        column.setPrefWidth(width);
+        return column;
+    }
+
+    private static String leaderboardName(LeaderboardFX lb) {
+        return lb == null ? "unknown"
+                : lb.getTechnicalName() != null ? lb.getTechnicalName()
+                : lb.getNameKey() != null ? lb.getNameKey() : "unknown";
+    }
+
+    private static OffsetDateTime gameTime(GamePlayerStatsFX stats) {
+        OffsetDateTime time = stats.getScoreTime();
+        return time == null && stats.getGame() != null ? stats.getGame().getStartTime() : time;
+    }
+
+    private VBox buildRatingSwingTab(List<GamePlayerStatsFX> newestFirst,
+                                     ObjectProperty<List<GamePlayerStatsFX>> windowGames,
+                                     ObjectProperty<List<GamePlayerStatsFX>> selectedGames,
+                                     Runnable checkCoPlayers) {
+        LocalPreferences.TabUserManagement prefs = localPreferences.getTabUserManagement();
+        var byLeaderboard = ratingPointsByLeaderboard(newestFirst);
+
+        ComboBox<String> leaderboardChoice = new ComboBox<>(FXCollections.observableArrayList(byLeaderboard.keySet()));
+        leaderboardChoice.setConverter(new StringConverter<>() {
+            @Override public String toString(String name) {
+                return name == null ? "" : String.format("%s (%,d games)", name, byLeaderboard.get(name).size());
+            }
+            @Override public String fromString(String s) { return s; }
+        });
+        leaderboardChoice.setValue(byLeaderboard.entrySet().stream()
+                .max(Comparator.comparingInt(e -> e.getValue().size()))
+                .map(Map.Entry::getKey).orElse(null));
+        Spinner<Integer> windowSize = new Spinner<>(new SpinnerValueFactory.IntegerSpinnerValueFactory(
+                1, 10_000, Math.max(1, prefs.getRatingSwingWindowSize()), 1));
+        windowSize.setEditable(true);
+        windowSize.setPrefWidth(90);
+        ComboBox<String> unit = new ComboBox<>(FXCollections.observableArrayList("games", "days"));
+        unit.setValue("days".equals(prefs.getRatingSwingWindowUnit()) ? "days" : "games");
+        ComboBox<String> direction = new ComboBox<>(FXCollections.observableArrayList("Biggest drop", "Biggest rise"));
+        direction.setValue("Biggest drop");
+
+        HBox controls = new HBox(8, new Label("Leaderboard"), leaderboardChoice, direction,
+                new Label("within"), windowSize, unit);
+        controls.setAlignment(Pos.CENTER_LEFT);
+
+        Label summary = new Label();
+        summary.setWrapText(true);
+        TableView<GamePlayerStatsFX> table = buildIndicatorGamesTable();
+        table.setPlaceholder(new Label("No rating swing in this window."));
+        Button coPlayersButton = new Button("Check Co-Players of These Games");
+        coPlayersButton.disableProperty().bind(Bindings.isEmpty(table.getItems()));
+        coPlayersButton.setOnAction(e -> checkCoPlayers.run());
+        HBox actions = new HBox(8, buildGameTableActions(table, selectedGames), coPlayersButton);
+        actions.setAlignment(Pos.CENTER_LEFT);
+
+        DateTimeFormatter dateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+        Runnable recompute = () -> {
+            boolean drop = "Biggest drop".equals(direction.getValue());
+            boolean days = "days".equals(unit.getValue());
+            int size = windowSize.getValue();
+            var points = byLeaderboard.getOrDefault(leaderboardChoice.getValue(), List.of());
+            var swing = GameHistoryPatterns.biggestSwing(points, drop,
+                    days ? Integer.MAX_VALUE : size, days ? Duration.ofDays(size) : null);
+            if (swing.isEmpty()) {
+                summary.setText(points.isEmpty() ? "No rating data for this leaderboard."
+                        : "No rating " + (drop ? "drop" : "rise") + " found within " + size + " " + unit.getValue() + ".");
+                table.getItems().clear();
+                windowGames.set(List.of());
+                return;
+            }
+            var s = swing.get();
+            List<GamePlayerStatsFX> swingGames = s.points().stream().map(GameHistoryPatterns.RatingPoint::item).toList();
+            long wins = s.points().stream().filter(p -> p.after() > p.before()).count();
+            long losses = s.points().stream().filter(p -> p.after() < p.before()).count();
+            OffsetDateTime from = s.points().getFirst().time();
+            OffsetDateTime to = s.points().getLast().time();
+            summary.setText(String.format("%+d points: %d → %d over %d games (%s → %s) | %d wins, %d losses",
+                    s.change(), s.startRating(), s.endRating(), swingGames.size(),
+                    from == null ? "?" : from.format(dateFormat), to == null ? "?" : to.format(dateFormat),
+                    wins, losses));
+            table.getItems().setAll(swingGames);
+            windowGames.set(swingGames);
+        };
+        leaderboardChoice.valueProperty().addListener((obs, o, n) -> recompute.run());
+        direction.valueProperty().addListener((obs, o, n) -> recompute.run());
+        unit.valueProperty().addListener((obs, o, n) -> {
+            prefs.setRatingSwingWindowUnit(n);
+            recompute.run();
+        });
+        windowSize.valueProperty().addListener((obs, o, n) -> {
+            prefs.setRatingSwingWindowSize(n);
+            recompute.run();
+        });
+        recompute.run();
+
+        Label hint = new Label("Finds the largest rating change from the start of one game to the end of a later game "
+                + "inside the window. Games are listed oldest first.");
+        hint.setStyle("-fx-text-fill: gray; -fx-font-size: 11;");
+        hint.setWrapText(true);
+        VBox content = new VBox(8, controls, summary, actions, table, hint);
+        content.setPadding(new Insets(12));
+        VBox.setVgrow(table, javafx.scene.layout.Priority.ALWAYS);
+        return content;
+    }
+
+    private CoPlayerView buildCoPlayerTab(Dialog<?> dialog, PlayerFX player,
+                                          Map<String, ObjectProperty<List<GamePlayerStatsFX>>> scopes) {
+        ComboBox<String> scope = new ComboBox<>(FXCollections.observableArrayList(scopes.keySet()));
+        scope.setValue(SCOPE_DROP);
+        Button loadButton = new Button("Load Co-Players");
+        loadButton.setMinWidth(Region.USE_PREF_SIZE);
+        Label scopeInfo = new Label();
+        scopeInfo.setStyle("-fx-text-fill: gray;");
+        DateTimeFormatter scopeDateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+        Runnable refreshScopeInfo = () -> {
+            List<GamePlayerStatsFX> scopeGames = scopes.get(scope.getValue()).get();
+            if (scopeGames.isEmpty()) {
+                scopeInfo.setText(SCOPE_HINTS.get(scope.getValue()));
+                return;
+            }
+            OffsetDateTime from = scopeGames.stream().map(UserManagementController::gameTime).filter(Objects::nonNull)
+                    .min(Comparator.naturalOrder()).orElse(null);
+            OffsetDateTime to = scopeGames.stream().map(UserManagementController::gameTime).filter(Objects::nonNull)
+                    .max(Comparator.naturalOrder()).orElse(null);
+            scopeInfo.setText(String.format("%,d games%s", scopeGames.size(), from == null ? ""
+                    : ", " + from.format(scopeDateFormat) + " → " + to.format(scopeDateFormat)));
+        };
+        scope.valueProperty().addListener((obs, o, n) -> refreshScopeInfo.run());
+        scopes.values().forEach(p -> p.addListener((obs, o, n) -> refreshScopeInfo.run()));
+        refreshScopeInfo.run();
+        BooleanProperty loading = new SimpleBooleanProperty(false);
+        loadButton.disableProperty().bind(Bindings.createBooleanBinding(
+                () -> loading.get() || scopes.get(scope.getValue()).get().isEmpty(),
+                loading, scope.valueProperty(), scopes.get(SCOPE_SELECTED), scopes.get(SCOPE_DROP),
+                scopes.get(SCOPE_SWING), scopes.get(SCOPE_REPORTED)));
+        Label status = new Label("Loads every player of the chosen games and counts the games they shared with this player.");
+        status.setWrapText(true);
+        HBox controls = new HBox(8, new Label("Games from"), scope, loadButton, scopeInfo);
+        controls.setAlignment(Pos.CENTER_LEFT);
+
+        TableView<GameHistoryPatterns.CoPlayer<GamePlayerStatsFX>> coTable = new TableView<>();
+        coTable.setPlaceholder(new Label("No co-players loaded."));
+        coTable.setPrefHeight(230);
+        IntegerProperty scopeSize = new SimpleIntegerProperty(1);
+        coTable.getColumns().addAll(List.of(
+                coPlayerColumn("Player", 160, c -> c.login == null ? "" : c.login),
+                coPlayerColumn("ID", 80, c -> c.playerId),
+                coPlayerColumn("Games", 60, c -> String.valueOf(c.gamesTogether())),
+                coPlayerColumn("Share", 60, c -> String.format("%.0f%%", 100.0 * c.gamesTogether() / Math.max(1, scopeSize.get()))),
+                coPlayerColumn("As ally", 65, c -> String.valueOf(c.asAlly)),
+                coPlayerColumn("As opponent", 85, c -> String.valueOf(c.asOpponent)),
+                coPlayerColumn("W-L with ally", 95, c -> c.winsWithAlly + "-" + c.lossesWithAlly),
+                coPlayerColumn("W-L vs opponent", 110, c -> c.winsAgainst + "-" + c.lossesAgainst)));
+        sortNumerically(coTable, "ID", "Games", "Share", "As ally", "As opponent", "W-L with ally", "W-L vs opponent");
+        coTable.setRowFactory(tv -> new TableRow<>() {
+            @Override
+            protected void updateItem(GameHistoryPatterns.CoPlayer<GamePlayerStatsFX> item, boolean empty) {
+                super.updateItem(item, empty);
+                setStyle(!empty && item != null && isRecurringCoPlayer(item, scopeSize.get()) ? "-fx-font-weight: bold;" : "");
+            }
+        });
+
+        TableView<GamePlayerStatsFX> sharedGames = buildIndicatorGamesTable();
+        sharedGames.setPlaceholder(new Label("Select a co-player to list the shared games."));
+        coTable.getSelectionModel().selectedItemProperty().addListener((obs, o, n) ->
+                sharedGames.getItems().setAll(n == null ? List.of() : n.games));
+        HBox sharedActions = new HBox(8, new Label("Shared games"), buildGameTableActions(sharedGames, scopes.get(SCOPE_SELECTED)));
+        sharedActions.setAlignment(Pos.CENTER_LEFT);
+
+        Map<String, List<GameHistoryPatterns.Participant>> participantCache = new HashMap<>();
+        Runnable analyze = () -> {
+            if (loading.get()) return;
+            String scopeName = scope.getValue();
+            List<GamePlayerStatsFX> withId = scopes.get(scopeName).get().stream()
+                    .filter(g -> g.getGame() != null && g.getGame().getId() != null)
+                    .toList();
+            if (withId.isEmpty()) {
+                status.setText(SCOPE_HINTS.get(scopeName));
+                return;
+            }
+            List<String> missing = withId.stream().map(g -> g.getGame().getId())
+                    .filter(id -> !participantCache.containsKey(id)).distinct().toList();
+            loading.set(true);
+            scope.setDisable(true);
+            status.setText(String.format("Loading players of %,d games...", missing.size()));
+            CompletableFuture.supplyAsync(() -> userService.getGameParticipants(missing, processed ->
+                            Platform.runLater(() -> status.setText(String.format(
+                                    "Loading players: %,d of %,d games", processed, missing.size())))))
+                    .whenComplete((dtos, error) -> Platform.runLater(() -> {
+                        loading.set(false);
+                        scope.setDisable(false);
+                        if (!dialog.isShowing()) return;
+                        if (error != null) {
+                            log.warn("Could not load co-players for player {}", player.getId(), error);
+                            status.setText("Could not load game participants. Try again.");
+                            return;
+                        }
+                        missing.forEach(id -> participantCache.put(id, new ArrayList<>()));
+                        for (com.faforever.commons.api.dto.GamePlayerStats dto : dtos) {
+                            if (dto.isAi() || dto.getGame() == null || dto.getPlayer() == null) continue;
+                            participantCache.computeIfAbsent(dto.getGame().getId(), id -> new ArrayList<>())
+                                    .add(new GameHistoryPatterns.Participant(dto.getGame().getId(),
+                                            dto.getPlayer().getId(), dto.getPlayer().getLogin(), (int) dto.getTeam()));
+                        }
+                        List<GameHistoryPatterns.TargetGame<GamePlayerStatsFX>> targetGames = withId.stream()
+                                .map(g -> new GameHistoryPatterns.TargetGame<>(g, g.getGame().getId(),
+                                        g.getTeam() == null ? null : g.getTeam().intValue(),
+                                        g.getResult() == GameOutcome.VICTORY ? Boolean.TRUE
+                                                : g.getResult() == GameOutcome.DEFEAT ? Boolean.FALSE : null))
+                                .toList();
+                        List<GameHistoryPatterns.Participant> participants = withId.stream()
+                                .flatMap(g -> participantCache.getOrDefault(g.getGame().getId(), List.of()).stream())
+                                .toList();
+                        var coPlayers = GameHistoryPatterns.coPlayers(targetGames, participants, player.getId());
+                        scopeSize.set(withId.size());
+                        coTable.getItems().setAll(coPlayers);
+                        long recurring = coPlayers.stream().filter(c -> isRecurringCoPlayer(c, withId.size())).count();
+                        status.setText(String.format("%s: %,d co-players across %,d games. %d in bold shared at least %d games "
+                                        + "(10%% of the games, minimum 3). W-L is this player's result in the shared games.",
+                                scopeName, coPlayers.size(), withId.size(), recurring, recurringThreshold(withId.size())));
+                    }));
+        };
+        loadButton.setOnAction(e -> analyze.run());
+
+        VBox content = new VBox(8, controls, status, coTable, sharedActions, sharedGames);
+        content.setPadding(new Insets(12));
+        VBox.setVgrow(coTable, javafx.scene.layout.Priority.ALWAYS);
+        VBox.setVgrow(sharedGames, javafx.scene.layout.Priority.ALWAYS);
+        return new CoPlayerView(content, scopeName -> {
+            // The running load's result would land under the new scope's name
+            if (loading.get()) {
+                status.setText("Co-players are still loading for " + scope.getValue() + ". Try again when done.");
+                return;
+            }
+            scope.setValue(scopeName);
+            analyze.run();
+        });
+    }
+
+    private static int recurringThreshold(int scopeSize) {
+        return Math.max(3, (int) Math.ceil(scopeSize * 0.1));
+    }
+
+    private static boolean isRecurringCoPlayer(GameHistoryPatterns.CoPlayer<?> coPlayer, int scopeSize) {
+        return coPlayer.gamesTogether() >= recurringThreshold(scopeSize);
+    }
+
+    private static TableColumn<GameHistoryPatterns.CoPlayer<GamePlayerStatsFX>, String> coPlayerColumn(
+            String title, double width, java.util.function.Function<GameHistoryPatterns.CoPlayer<GamePlayerStatsFX>, String> value) {
+        TableColumn<GameHistoryPatterns.CoPlayer<GamePlayerStatsFX>, String> column = new TableColumn<>(title);
+        column.setCellValueFactory(d -> new SimpleStringProperty(value.apply(d.getValue())));
+        column.setPrefWidth(width);
+        return column;
+    }
+
+    /** Game ids of the given rows in table order (follows the current sort), without duplicates. */
+    private static String joinGameIds(List<GamePlayerStatsFX> rows) {
+        return rows.stream()
+                .map(g -> g.getGame() == null ? null : g.getGame().getId())
+                .filter(Objects::nonNull)
+                .distinct()
+                .collect(Collectors.joining(", "));
+    }
+
+    private static List<GamePlayerStatsFX> selectedInTableOrder(TableView<GamePlayerStatsFX> table) {
+        Set<GamePlayerStatsFX> selected = Collections.newSetFromMap(new IdentityHashMap<>());
+        selected.addAll(table.getSelectionModel().getSelectedItems());
+        return table.getItems().stream().filter(selected::contains).toList();
+    }
+
+    /**
+     * Start Replay / Copy buttons for a game table. Rows multi-select with Ctrl/Shift+click; Ctrl+C and the row menu
+     * copy the selected game ids; double-clicking a row starts its replay.
+     */
+    private HBox buildGameTableActions(TableView<GamePlayerStatsFX> table,
+                                       ObjectProperty<List<GamePlayerStatsFX>> selectedGames) {
+        table.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
+        // The latest non-empty selection becomes the Co-Players "Selected games" source
+        table.getSelectionModel().getSelectedItems().addListener((ListChangeListener<GamePlayerStatsFX>) change -> {
+            if (!table.getSelectionModel().getSelectedItems().isEmpty()) {
+                selectedGames.set(selectedInTableOrder(table));
+            }
+        });
+        Button startButton = new Button("Start Replay");
+        Button copySelectedButton = new Button();
+        Button copyAllButton = new Button();
+        BooleanProperty replayStarting = new SimpleBooleanProperty(false);
+        var selectedItems = table.getSelectionModel().getSelectedItems();
+        startButton.disableProperty().bind(table.getSelectionModel().selectedItemProperty().isNull().or(replayStarting));
+        startButton.setOnAction(e -> startReplayOf(table.getSelectionModel().getSelectedItem(), startButton, replayStarting));
+
+        copySelectedButton.textProperty().bind(Bindings.format("Copy Selected IDs (%d)", Bindings.size(selectedItems)));
+        copySelectedButton.disableProperty().bind(Bindings.isEmpty(selectedItems));
+        Runnable copySelected = () -> {
+            if (!selectedItems.isEmpty()) copyToClipboard(joinGameIds(selectedInTableOrder(table)));
+        };
+        copySelectedButton.setOnAction(e -> copySelected.run());
+        copyAllButton.textProperty().bind(Bindings.format("Copy All IDs (%d)", Bindings.size(table.getItems())));
+        copyAllButton.disableProperty().bind(Bindings.isEmpty(table.getItems()));
+        copyAllButton.setOnAction(e -> copyToClipboard(joinGameIds(table.getItems())));
+
+        table.setOnKeyPressed(e -> {
+            if (e.isShortcutDown() && e.getCode() == javafx.scene.input.KeyCode.C) {
+                copySelected.run();
+                e.consume();
+            }
+        });
+        table.setRowFactory(tv -> {
+            TableRow<GamePlayerStatsFX> row = new TableRow<>();
+            row.setOnMouseClicked(e -> {
+                if (e.getButton() == javafx.scene.input.MouseButton.PRIMARY && e.getClickCount() == 2
+                        && !row.isEmpty() && !e.isShortcutDown() && !e.isShiftDown()) {
+                    startReplayOf(row.getItem(), startButton, replayStarting);
+                }
+            });
+            row.setOnContextMenuRequested(e -> {
+                if (row.isEmpty()) return;
+                if (!row.isSelected()) table.getSelectionModel().clearAndSelect(row.getIndex());
+                MenuItem start = new MenuItem("Start Replay " + (row.getItem().getGame() == null ? "" : row.getItem().getGame().getId()));
+                start.setDisable(replayStarting.get());
+                start.setOnAction(a -> startReplayOf(row.getItem(), startButton, replayStarting));
+                MenuItem copy = new MenuItem(String.format("Copy %d Selected Game IDs", selectedItems.size()));
+                copy.setOnAction(a -> copySelected.run());
+                MenuItem selectAll = new MenuItem("Select All");
+                selectAll.setOnAction(a -> table.getSelectionModel().selectAll());
+                new ContextMenu(start, copy, selectAll).show(row, e.getScreenX(), e.getScreenY());
+                e.consume();
+            });
+            return row;
+        });
+        for (Button button : List.of(startButton, copySelectedButton, copyAllButton)) {
+            button.setMinWidth(Region.USE_PREF_SIZE);
+        }
+        HBox box = new HBox(8, startButton, copySelectedButton, copyAllButton);
+        box.setAlignment(Pos.CENTER_LEFT);
+        return box;
+    }
+
+    private static void putIndicatorGames(Map<String, List<GamePlayerStatsFX>> target, boolean flagged,
+                                          String name, List<GamePlayerStatsFX> games) {
+        if (!games.isEmpty()) {
+            target.put((flagged ? "[FLAG] " : "[OK] ") + name + " (" + games.size() + ")", games);
+        }
+    }
+
+    private static void refreshIndicatorGames(ComboBox<String> choice, Map<String, List<GamePlayerStatsFX>> indicatorGames,
+                                              TableView<GamePlayerStatsFX> table) {
+        String previous = choice.getValue();
+        String previousName = previous == null ? null : indicatorName(previous);
+        choice.getItems().setAll(indicatorGames.keySet());
+        // Keep the user's indicator selected across threshold changes; otherwise default to the first (flagged first)
+        String next = indicatorGames.keySet().stream()
+                .filter(k -> indicatorName(k).equals(previousName))
+                .findFirst()
+                .orElseGet(() -> indicatorGames.keySet().stream()
+                        .filter(k -> k.startsWith("[FLAG]"))
+                        .findFirst()
+                        .orElse(indicatorGames.keySet().stream().findFirst().orElse(null)));
+        choice.setValue(null);
+        choice.setValue(next);
+        if (next == null) {
+            table.getItems().clear();
+        }
+    }
+
+    /** Strips status prefix, count suffix and threshold values so a selection survives threshold changes. */
+    private static String indicatorName(String key) {
+        return key.replaceFirst("^\\[[A-Z]+] ", "")
+                .replaceFirst(" \\(\\d+\\)$", "")
+                .replaceAll("\\d+", "#");
+    }
+
+    private TableView<GamePlayerStatsFX> buildIndicatorGamesTable() {
+        TableView<GamePlayerStatsFX> table = new TableView<>();
+        table.setPlaceholder(new Label("No games for this indicator."));
+        table.setPrefHeight(260);
+        DateTimeFormatter dateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+
+        TableColumn<GamePlayerStatsFX, String> idColumn = new TableColumn<>("Game ID");
+        idColumn.setCellValueFactory(d -> new SimpleStringProperty(
+                d.getValue().getGame() == null ? "" : d.getValue().getGame().getId()));
+        idColumn.setPrefWidth(100);
+
+        TableColumn<GamePlayerStatsFX, String> dateColumn = new TableColumn<>("Date");
+        dateColumn.setCellValueFactory(d -> {
+            OffsetDateTime time = d.getValue().getScoreTime();
+            if (time == null && d.getValue().getGame() != null) time = d.getValue().getGame().getStartTime();
+            return new SimpleStringProperty(time == null ? "" : time.format(dateFormat));
+        });
+        dateColumn.setPrefWidth(130);
+
+        TableColumn<GamePlayerStatsFX, String> nameColumn = new TableColumn<>("Game");
+        nameColumn.setCellValueFactory(d -> new SimpleStringProperty(
+                d.getValue().getGame() == null || d.getValue().getGame().getName() == null
+                        ? "" : d.getValue().getGame().getName()));
+        nameColumn.setPrefWidth(230);
+
+        TableColumn<GamePlayerStatsFX, String> ratingColumn = new TableColumn<>("Rating change");
+        ratingColumn.setCellValueFactory(d -> {
+            Number change = d.getValue().ratingChangeProperty().get();
+            return new SimpleStringProperty(change == null ? "" : String.format("%+d", change.intValue()));
+        });
+        ratingColumn.setPrefWidth(100);
+
+        TableColumn<GamePlayerStatsFX, String> durationColumn = new TableColumn<>("Duration");
+        durationColumn.setCellValueFactory(d -> {
+            Duration duration = gameDuration(d.getValue());
+            return new SimpleStringProperty(duration == null ? ""
+                    : String.format("%d:%02d", duration.toMinutes(), duration.toSecondsPart()));
+        });
+        durationColumn.setPrefWidth(70);
+
+        TableColumn<GamePlayerStatsFX, String> scoreColumn = new TableColumn<>("Score");
+        scoreColumn.setCellValueFactory(d -> new SimpleStringProperty(
+                d.getValue().getScore() == null ? "" : String.valueOf(d.getValue().getScore())));
+        scoreColumn.setPrefWidth(60);
+
+        TableColumn<GamePlayerStatsFX, String> validityColumn = new TableColumn<>("Validity");
+        validityColumn.setCellValueFactory(d -> new SimpleStringProperty(
+                d.getValue().getGame() == null || d.getValue().getGame().getValidity() == null
+                        ? "" : d.getValue().getGame().getValidity().name()));
+        validityColumn.setPrefWidth(170);
+
+        table.getColumns().addAll(List.of(idColumn, dateColumn, nameColumn, ratingColumn, durationColumn, scoreColumn, validityColumn));
+        sortNumerically(table, "Game ID", "Rating change", "Duration", "Score");
+        return table;
+    }
+
+    private void startReplayOf(GamePlayerStatsFX stats, Button startButton, BooleanProperty replayStarting) {
+        startReplayOf(stats, startButton.textProperty(), "Start Replay", replayStarting);
+    }
+
+    /** Downloads and opens the game's replay off the FX thread; {@code statusText} shows progress, then {@code idleText}. */
+    private void startReplayOf(GamePlayerStatsFX stats, javafx.beans.property.StringProperty statusText, String idleText,
+                               BooleanProperty replayStarting) {
+        if (stats == null || stats.getGame() == null || stats.getGame().getId() == null || replayStarting.get()) {
+            return;
+        }
+        String gameId = stats.getGame().getId();
+        replayStarting.set(true);
+        statusText.set("Starting replay " + gameId + "...");
+        CompletableFuture.supplyAsync(() -> replayLauncher.downloadAndOpen(gameId))
+                .whenComplete((started, error) -> Platform.runLater(() -> {
+                    statusText.set(idleText);
+                    replayStarting.set(false);
+                    if (error != null || !Boolean.TRUE.equals(started)) {
+                        log.warn("Could not start replay {} from game analysis", gameId, error);
+                        showRatingCheckAlert(Alert.AlertType.ERROR, "Could not download or start replay " + gameId + ".");
+                    }
+                }));
+    }
+
+    private VBox buildReplayDesyncControls(Dialog<?> dialog, String playerId, FeaturedModFX featuredMod) {
+        TextField countField = new TextField(localPreferences.getTabUserManagement().getDesyncCheckGamesCountField());
+        countField.textProperty().addListener((obs, o, n) ->
+                localPreferences.getTabUserManagement().setDesyncCheckGamesCountField(n));
+        countField.setPromptText("All games");
+        countField.setPrefColumnCount(7);
+        Label countLabel = new Label("Recent replays");
+        countLabel.setLabelFor(countField);
+        Button checkButton = new Button("Check Replays");
+        HBox controls = new HBox(8, countLabel, countField, checkButton);
+        controls.setAlignment(Pos.CENTER_LEFT);
+
+        Label status = new Label("Each replay is downloaded and checked individually.");
+        TextArea results = new TextArea();
+        results.setEditable(false);
+        VBox content = new VBox(8, controls, status, results);
+        content.setPadding(new Insets(12));
+        VBox.setVgrow(results, javafx.scene.layout.Priority.ALWAYS);
+
+        checkButton.setOnAction(event -> {
+            int limit = parsePositiveLimit(countField.getText());
+            if (limit < 0) {
+                status.setText("Enter a positive replay count or leave the field blank for all games.");
+                return;
+            }
+
+            Task<Void> task = new Task<>() {
+                @Override
+                protected Void call() {
+                    updateMessage("Loading replay history...");
+                    List<GamePlayerStatsFX> games = gamePlayerStatsMapper.map(
+                            userService.getRecentPlayedGames(playerId, featuredMod, limit,
+                                    loaded -> updateMessage(formatGameHistoryProgress(loaded, limit))));
+                    if (!isCancelled()) {
+                        checkReplayDesyncs(games, this, results, this::updateMessage);
+                    }
+                    return null;
+                }
+            };
+
+            results.clear();
+            checkButton.setDisable(true);
+            countField.setDisable(true);
+            status.textProperty().bind(task.messageProperty());
+            task.setOnSucceeded(finished -> finishReplayCheck(status, countField, checkButton));
+            task.setOnFailed(failed -> {
+                finishReplayCheck(status, countField, checkButton);
+                log.warn("Could not check replays for player {}", playerId, task.getException());
+                status.setText("Could not load or check replay history. Try again.");
+            });
+            dialog.setOnHidden(hidden -> task.cancel());
+            CompletableFuture.runAsync(task);
+        });
+
+        return content;
+    }
+
+    private void finishReplayCheck(Label status, TextField countField, Button checkButton) {
+        String message = status.getText();
+        status.textProperty().unbind();
+        status.setText(message);
+        countField.setDisable(false);
+        checkButton.setDisable(false);
+    }
+
+    private void checkReplayDesyncs(List<GamePlayerStatsFX> games, Task<?> task, TextArea results,
+                                    java.util.function.Consumer<String> progress) {
+        HttpClient httpClient = HttpClient.newBuilder()
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .connectTimeout(java.time.Duration.ofSeconds(15))
+                .build();
+        int checked = 0;
+        int found = 0;
+        for (int i = 0; i < games.size() && !task.isCancelled(); i++) {
+            GameFX game = games.get(i).getGame();
+            progress.accept(String.format("Checking replay %d of %d...", i + 1, games.size()));
+            if (game == null || game.getId() == null) {
+                continue;
+            }
+            Path replayFile = null;
+            try {
+                String replayUrl = game.getReplayUrl(replayDownLoadFormat);
+                if (replayUrl == null || replayUrl.isBlank()) {
+                    continue;
+                }
+                replayFile = replayStorageService.createTemporaryReplayFile("rating-desync-");
+                FafApiCommunicationService.checkRateLimit();
+                HttpRequest request = HttpRequest.newBuilder(URI.create(replayUrl))
+                        .timeout(java.time.Duration.ofSeconds(30))
+                        .build();
+                HttpResponse<Path> response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(replayFile));
+                if (response.statusCode() != 200) {
+                    continue;
+                }
+                try (ReplayStorageService.PreparedReplay prepared = replayStorageService.prepareReplayForParsing(replayFile)) {
+                    ReplayDataParser parser = new ReplayDataParser(prepared.path(), objectMapper);
+                    boolean desync = ReplayAnalysisController.checkReplayEventsForDesync(parser.getEvents()).desync();
+                    checked++;
+                    if (desync) {
+                        found++;
+                        OffsetDateTime time = games.get(i).getScoreTime();
+                        if (time == null) {
+                            time = game.getStartTime();
+                        }
+                        String date = time == null ? "Unknown date" : time.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+                        Platform.runLater(() -> {
+                            if (!task.isCancelled()) {
+                                results.appendText("Game " + game.getId() + " | " + date + " | Desync detected\n");
+                            }
+                        });
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Exception e) {
+                log.debug("Could not check replay for game {}", game.getId(), e);
+            } finally {
+                if (replayFile != null) {
+                    try {
+                        Files.deleteIfExists(replayFile);
+                    } catch (IOException e) {
+                        log.debug("Could not delete temporary replay {}", replayFile, e);
+                    }
+                }
+            }
+        }
+        progress.accept(String.format("%d desyncs found. %d of %d replays checked.", found, checked, games.size()));
+    }
+
+    /** Invalid reasons tied to how a game ended; every other reason comes from the lobby setup. */
+    private static final Set<Validity> RESULT_INVALIDITY = EnumSet.of(
+            Validity.TOO_SHORT, Validity.UNKNOWN_RESULT, Validity.TOO_MANY_DESYNCS, Validity.MUTUAL_DRAW);
+
     private static String formatCheckLine(boolean flagged, String checkName, String value) {
-        return String.format("[%-4s]  %-45s %s%n", flagged ? "FLAG" : "OK", checkName, value);
+        return String.format("[%-4s]  %-53s %s%n", flagged ? "FLAG" : "OK", checkName, value);
     }
 
     private static int parsePositiveLimit(String text) {
-        try {
-            int value = Integer.parseInt(text == null ? "" : text.trim());
-            return value > 0 ? value : Integer.MAX_VALUE;
-        } catch (NumberFormatException ignored) {
+        String count = text.trim();
+        if (count.isEmpty() || count.equalsIgnoreCase("all")) {
             return Integer.MAX_VALUE;
+        }
+        try {
+            int value = Integer.parseInt(count);
+            return value > 0 ? value : -1;
+        } catch (NumberFormatException ignored) {
+            return -1;
         }
     }
 

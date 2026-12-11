@@ -21,6 +21,7 @@ import com.faforever.moderatorclient.api.domain.ModerationReportService;
 import com.faforever.moderatorclient.api.domain.UserService;
 import com.faforever.moderatorclient.config.ApplicationPaths;
 import com.faforever.moderatorclient.config.TemplateAndReasonConfig;
+import com.faforever.moderatorclient.replay.ReplayLauncher;
 import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.ui.*;
 import com.faforever.moderatorclient.ui.domain.BanInfoFX;
@@ -157,6 +158,7 @@ public class ModerationReportController implements Controller<Region> {
     private final BanService banService;
     private final UserService userService;
     private final ReplayStorageService replayStorageService;
+    private final ReplayLauncher replayLauncher;
     public Button createReportForumReporterButton;
     public Button createReportForumOffenderButton;
     public TableColumn lastActivity;
@@ -392,44 +394,7 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     public void onStartReplay() {
-        String replayId = startReplayButton.getId();
-        String replayUrl = String.format(replayDownLoadFormat, replayId);
-        Path stagingFilePath = null;
-        try {
-            Path resolvedReplayPath = replayStorageService.resolveReplayFile(Integer.parseInt(replayId));
-            stagingFilePath = replayStorageService.createTemporaryReplayFile("download_" + replayId + "_");
-
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(replayUrl))
-                    .build();
-
-            HttpResponse<Path> response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(stagingFilePath));
-
-            if (response.statusCode() >= 200 && response.statusCode() < 300) {
-                Files.move(stagingFilePath, resolvedReplayPath, StandardCopyOption.REPLACE_EXISTING);
-                if (!GraphicsEnvironment.isHeadless() && Desktop.isDesktopSupported()
-                        && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
-                    Desktop.getDesktop().open(resolvedReplayPath.toFile());
-                } else {
-                    new ProcessBuilder("cmd", "/c", "start", "", resolvedReplayPath.toAbsolutePath().toString()).start();
-                }
-            } else {
-                log.error("Failed to download replay {}: HTTP {}", replayId, response.statusCode());
-                Files.deleteIfExists(stagingFilePath);
-            }
-        } catch (IOException | InterruptedException e) {
-            log.error("Failed to start replay {} from {}", replayId, replayUrl, e);
-            if (stagingFilePath != null) {
-                try {
-                    Files.deleteIfExists(stagingFilePath);
-                } catch (IOException cleanupException) {
-                    log.warn("Failed to delete temp file {}", stagingFilePath, cleanupException);
-                }
-            }
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        replayLauncher.downloadAndOpen(startReplayButton.getId());
     }
 
     private void removeTrailingComma(StringBuilder sb) {
@@ -2234,8 +2199,6 @@ public class ModerationReportController implements Controller<Region> {
 
         String moderatorEventsLog = moderatorEvents.stream()
                 .filter(event -> {
-                    if (event.playerNameFromCommandSource() == null) return false;
-
                     String message = event.message();
                     boolean filterOut = false;
 
@@ -2270,6 +2233,7 @@ public class ModerationReportController implements Controller<Region> {
                 .map(event -> {
                     long timeMillis = event.time().toMillis();
                     String formattedChatMessageTime = formatChatMessageTime(timeMillis);
+                    String commandSource = Objects.toString(event.playerNameFromCommandSource(), "System");
 
                     String formattedMessage = event.message();
                     if (formattedMessage.contains("focus army from")) {
@@ -2310,7 +2274,7 @@ public class ModerationReportController implements Controller<Region> {
 
                     return String.format("%s from %s : %s",
                             formattedChatMessageTime,
-                            event.playerNameFromCommandSource(),
+                            commandSource,
                             formattedMessage
                     );
                 })
@@ -2415,7 +2379,7 @@ public class ModerationReportController implements Controller<Region> {
 
                 chatLogFiltered.append(header);
 
-                String metadataInfo = generateMetadataInfo(replayDataParser);
+                String metadataInfo = generateMetadataInfo(replayDataParser, report);
                 chatLogFiltered.append(metadataInfo);
 
                 String filteredChatLog = filterAndAppendChatLog(chatLog);
@@ -4119,7 +4083,7 @@ public class ModerationReportController implements Controller<Region> {
         return new DesyncResult(false, -1);
     }
 
-    private String generateMetadataInfo(ReplayDataParser replayDataParser) {
+    private String generateMetadataInfo(ReplayDataParser replayDataParser, ModerationReportFX moderationReport) {
         ReplayMetadata metadata = replayDataParser.getMetadata();
         List<GameOption> gameOptions = replayDataParser.getGameOptions();
         Map<String, Map<String, ?>> mods = replayDataParser.getMods();
@@ -4158,19 +4122,20 @@ public class ModerationReportController implements Controller<Region> {
             report.append("[!] Non-Default Common Army: ").append(commonArmy).append("\n");
         }
 
-        String reporterLoginName = String.valueOf(currentlySelectedItemNotNull.getReporter().getLogin());
-
-        boolean reporterParticipated = false;
-        for (Map.Entry<String, List<String>> entry : metadata.getTeams().entrySet()) {
-            List<String> playerNames = entry.getValue();
-            if (playerNames.contains(reporterLoginName)) {
-                reporterParticipated = true;
-                break;
+        if (moderationReport.getReporter() != null) {
+            String reporterLoginName = String.valueOf(moderationReport.getReporter().getLogin());
+            boolean reporterParticipated = false;
+            for (Map.Entry<String, List<String>> entry : metadata.getTeams().entrySet()) {
+                List<String> playerNames = entry.getValue();
+                if (playerNames.contains(reporterLoginName)) {
+                    reporterParticipated = true;
+                    break;
+                }
             }
-        }
 
-        if (!reporterParticipated) {
-            report.append(String.format("[!] Reporter '%s' does not exist in any of the team names.\n", reporterLoginName));
+            if (!reporterParticipated) {
+                report.append(String.format("[!] Reporter '%s' does not exist in any of the team names.\n", reporterLoginName));
+            }
         }
 
         report.append("\nHost: ").append(metadata.getHost()).append("\n")

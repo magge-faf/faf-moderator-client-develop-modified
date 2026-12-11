@@ -92,11 +92,6 @@ public class BanInfoController implements Controller<Pane> {
 
     private static final String MULTI_ACCOUNT_REASON =
             "Account suspended due to detection of multiple accounts for the same user.";
-    // The FAF API/DB currently caps the ban reason column at 255 chars and rejects longer values
-    // with a raw "data too long for column" error instead of a clear message. We warn client-side
-    // here as a stopgap until that is fixed at the API/schema level.
-    // See https://github.com/FAForever/db/issues/335
-    private static final int BAN_REASON_MAX_LENGTH = 255;
 
     @Getter
     private BanInfoFX banInfo;
@@ -259,86 +254,106 @@ public class BanInfoController implements Controller<Pane> {
         if (!validate()) {
             return;
         }
-        if (banInfo.getPlayer() == null) {
-            PlayerFX playerFX = new PlayerFX();
-            playerFX.setId(affectedUserTextField.getText());
-            banInfo.setPlayer(playerFX);
-        }
-
-        banInfo.setReason(banReasonTextField.getText());
-
-        if (forNoOfDaysBanRadioButton.isSelected())
-            banInfo.setExpiresAt(OffsetDateTime.now(ZoneOffset.UTC).plusDays(Long.parseLong(banDaysTextField.getText())));
-        else if (temporaryBanRadioButton.isSelected()) {
-            banInfo.setExpiresAt(OffsetDateTime.of(LocalDateTime.parse(untilTextField.getText(), DateTimeFormatter.ISO_LOCAL_DATE_TIME), ZoneOffset.UTC));
-        } else if (warningBanRadioButton.isSelected()) {
-            banInfo.setExpiresAt(OffsetDateTime.now(ZoneOffset.UTC).plusMinutes(5));
-        } else {
-            // permanentBanRadioButton or multiAccountBanRadioButton — no expiry
-            banInfo.setExpiresAt(null);
-        }
-
-        if (chatOnlyBanRadioButton.isSelected()) {
-            banInfo.setLevel(BanLevel.CHAT);
-        } else if (vaultBanRadioButton.isSelected()) {
-            banInfo.setLevel(BanLevel.VAULT);
-        } else {
-            banInfo.setLevel(BanLevel.GLOBAL);
-        }
-
-        if (!StringUtils.isBlank(reportIdTextField.getText())) {
-            ModerationReportFX moderationReportFx = new ModerationReportFX();
-            moderationReportFx.setId(reportIdTextField.getText());
-            banInfo.setModerationReport(moderationReportFx);
-        }
-
-
+        // The form edits the table's own row; a failed or cancelled save must leave it as it was
+        PlayerFX originalPlayer = banInfo.getPlayer();
+        String originalReason = banInfo.getReason();
+        OffsetDateTime originalExpiresAt = banInfo.getExpiresAt();
+        BanLevel originalLevel = banInfo.getLevel();
+        ModerationReportFX originalModerationReport = banInfo.getModerationReport();
+        boolean saved = false;
         try {
-            if (banInfo.getId() == null) {
-                log.debug("Creating ban for player '{}' with reason: {}", banInfo.getPlayer().toString(), banReasonTextField.getText());
-                String newBanId = banService.createBan(banInfo);
-                BanInfoFX loadedBanInfo = banService.getBanInfoById(newBanId);
-                if (postedListener != null) {
-                    postedListener.accept(loadedBanInfo);
-                }
-                runPostBanActions();
+            if (banInfo.getPlayer() == null) {
+                PlayerFX playerFX = new PlayerFX();
+                playerFX.setId(affectedUserTextField.getText());
+                banInfo.setPlayer(playerFX);
+            }
+
+            banInfo.setReason(banReasonTextField.getText());
+
+            if (forNoOfDaysBanRadioButton.isSelected())
+                banInfo.setExpiresAt(OffsetDateTime.now(ZoneOffset.UTC).plusDays(Long.parseLong(banDaysTextField.getText())));
+            else if (temporaryBanRadioButton.isSelected()) {
+                banInfo.setExpiresAt(OffsetDateTime.of(LocalDateTime.parse(untilTextField.getText(), DateTimeFormatter.ISO_LOCAL_DATE_TIME), ZoneOffset.UTC));
+            } else if (warningBanRadioButton.isSelected()) {
+                banInfo.setExpiresAt(OffsetDateTime.now(ZoneOffset.UTC).plusMinutes(5));
             } else {
-                log.debug("Updating ban id '{}'", banInfo.getId());
-                if (originalBanStatus == BanStatus.BANNED) {
-                    if (directEditUnlocked) {
-                        banService.patchBanInfo(banInfo);
-                        runPostBanActions();
-                        close();
-                        return;
-                    }
-                    if (!ViewHelper.confirmDialog(
-                            "Disable or Replace active ban",
-                            "Saving here will disable the current active ban and create a new replacement ban with the updated values. Use Revocation instead if you only want to disable the ban."
-                    )) {
-                        return;
-                    }
-                    // Active ban: revoke old entry and create a new one so all fields are persisted
-                    String newBanId = banService.revokeThenCreateBan(banInfo);
+                // permanentBanRadioButton or multiAccountBanRadioButton — no expiry
+                banInfo.setExpiresAt(null);
+            }
+
+            if (chatOnlyBanRadioButton.isSelected()) {
+                banInfo.setLevel(BanLevel.CHAT);
+            } else if (vaultBanRadioButton.isSelected()) {
+                banInfo.setLevel(BanLevel.VAULT);
+            } else {
+                banInfo.setLevel(BanLevel.GLOBAL);
+            }
+
+            if (!StringUtils.isBlank(reportIdTextField.getText())) {
+                ModerationReportFX moderationReportFx = new ModerationReportFX();
+                moderationReportFx.setId(reportIdTextField.getText());
+                banInfo.setModerationReport(moderationReportFx);
+            }
+
+
+            try {
+                if (banInfo.getId() == null) {
+                    log.debug("Creating ban for player '{}' with reason: {}", banInfo.getPlayer().toString(), banReasonTextField.getText());
+                    String newBanId = banService.createBan(banInfo);
+                    saved = true;
                     BanInfoFX loadedBanInfo = banService.getBanInfoById(newBanId);
                     if (postedListener != null) {
                         postedListener.accept(loadedBanInfo);
                     }
                     runPostBanActions();
                 } else {
-                    banService.patchBanInfo(banInfo);
-                    runPostBanActions();
+                    log.debug("Updating ban id '{}'", banInfo.getId());
+                    if (originalBanStatus == BanStatus.BANNED) {
+                        if (directEditUnlocked) {
+                            banService.patchBanInfo(banInfo);
+                            saved = true;
+                            runPostBanActions();
+                            close();
+                            return;
+                        }
+                        if (!ViewHelper.confirmDialog(
+                                "Disable or Replace active ban",
+                                "Saving here will disable the current active ban and create a new replacement ban with the updated values. Use Revocation instead if you only want to disable the ban."
+                        )) {
+                            return;
+                        }
+                        // Active ban: revoke old entry and create a new one so all fields are persisted
+                        String newBanId = banService.revokeThenCreateBan(banInfo);
+                        saved = true;
+                        BanInfoFX loadedBanInfo = banService.getBanInfoById(newBanId);
+                        if (postedListener != null) {
+                            postedListener.accept(loadedBanInfo);
+                        }
+                        runPostBanActions();
+                    } else {
+                        banService.patchBanInfo(banInfo);
+                        saved = true;
+                        runPostBanActions();
+                    }
                 }
+            } catch (HttpClientErrorException exception) {
+                if (isBanReasonTooLong(exception)) {
+                    ViewHelper.errorDialog("Ban not saved",
+                            "The FAF API rejected the ban reason as too long. Shorten it and try again.");
+                    return;
+                }
+                throw exception;
             }
-        } catch (HttpClientErrorException exception) {
-            if (isBanReasonTooLong(exception)) {
-                ViewHelper.errorDialog("Ban not saved",
-                        "The ban reason is too long for the FAF API to store. "
-                                + "Shorten it to " + BAN_REASON_MAX_LENGTH + " characters or fewer and try again.");
-                return;
+            close();
+        } finally {
+            if (!saved) {
+                banInfo.setPlayer(originalPlayer);
+                banInfo.setReason(originalReason);
+                banInfo.setExpiresAt(originalExpiresAt);
+                banInfo.setLevel(originalLevel);
+                banInfo.setModerationReport(originalModerationReport);
             }
-            throw exception;
         }
-        close();
     }
 
     private static boolean isBanReasonTooLong(HttpClientErrorException exception) {
@@ -358,9 +373,6 @@ public class BanInfoController implements Controller<Pane> {
 
         if (StringUtils.isBlank(banReasonTextField.getText())) {
             validationErrors.add("No ban reason is given.");
-        } else if (banReasonTextField.getText().length() > BAN_REASON_MAX_LENGTH) {
-            validationErrors.add("Ban reason is " + banReasonTextField.getText().length()
-                    + " characters, but the limit is " + BAN_REASON_MAX_LENGTH + ". Please shorten it.");
         }
 
         if (!forNoOfDaysBanRadioButton.isSelected() && !temporaryBanRadioButton.isSelected()

@@ -241,6 +241,89 @@ public class UserService {
     }
 
     public List<GamePlayerStats> getLastThousandPlayedGamesByFeaturedMod(@NotNull String userId, int page, FeaturedModFX featuredModFX) {
+        return fafApi.getPage(GamePlayerStats.class, playedGamesRoute(userId, featuredModFX), 1000, page, Collections.emptyMap());
+    }
+
+    public List<GamePlayerStats> getRecentPlayedGames(@NotNull String userId, FeaturedModFX featuredMod, int limit,
+                                                    IntConsumer loadedCountConsumer) {
+        return getRecentPlayedGames(userId, featuredMod, limit, null, loadedCountConsumer);
+    }
+
+    /** Newest games first, at most {@code limit}, only games scored at or after {@code since} when it is set. */
+    public List<GamePlayerStats> getRecentPlayedGames(@NotNull String userId, FeaturedModFX featuredMod, int limit,
+                                                    java.time.Instant since, IntConsumer loadedCountConsumer) {
+        final int pageSize = 1000;
+        ElideNavigatorOnCollection<GamePlayerStats> route = playedGamesRoute(userId, featuredMod, since)
+                .addSortingRule("id", false);
+        List<GamePlayerStats> games = new ArrayList<>();
+        // A game scored between page requests shifts later rows onto the next page; skip rows already loaded
+        java.util.Set<String> loadedIds = new java.util.HashSet<>();
+        for (int page = 1; games.size() < limit; page++) {
+            List<GamePlayerStats> results = fafApi.getPage(GamePlayerStats.class, route, pageSize, page, Collections.emptyMap());
+            int count = 0;
+            for (GamePlayerStats result : results) {
+                if (games.size() >= limit) break;
+                if (result.getId() != null && !loadedIds.add(result.getId())) continue;
+                games.add(result);
+                count++;
+            }
+            if (count > 0) {
+                loadedCountConsumer.accept(games.size());
+            }
+            if (results.size() < pageSize) {
+                break;
+            }
+        }
+        return games;
+    }
+
+    /**
+     * Loads every player of the given games (player and game ids only), in batches to keep the filter URL short.
+     */
+    public List<GamePlayerStats> getGameParticipants(@NotNull Collection<String> gameIds, IntConsumer processedGamesConsumer) {
+        final int batchSize = 50;
+        List<String> ids = new ArrayList<>(new java.util.LinkedHashSet<>(gameIds));
+        List<GamePlayerStats> participants = new ArrayList<>();
+        for (int from = 0; from < ids.size(); from += batchSize) {
+            List<String> batch = ids.subList(from, Math.min(from + batchSize, ids.size()));
+            ElideNavigatorOnCollection<GamePlayerStats> route = ElideNavigator.of(GamePlayerStats.class)
+                    .collection()
+                    .addInclude("game")
+                    .addInclude("player")
+                    .setFilter(ElideNavigator.qBuilder().string("game.id").in(new ArrayList<>(batch)));
+            participants.addAll(fafApi.getAll(GamePlayerStats.class, route));
+            processedGamesConsumer.accept(from + batch.size());
+        }
+        return participants;
+    }
+
+    /** Number of games the player has played with the filter, or empty when the API does not report it. */
+    public java.util.OptionalLong countPlayedGames(@NotNull String userId, FeaturedModFX featuredMod,
+                                                   java.time.Instant since) {
+        ElideNavigatorOnCollection<GamePlayerStats> route = ElideNavigator.of(GamePlayerStats.class).collection()
+                .setFilter(playedGamesFilter(userId, featuredMod, since));
+        try {
+            return fafApi.count(route);
+        } catch (RuntimeException e) {
+            log.warn("Could not count games played by player {}", userId, e);
+            return java.util.OptionalLong.empty();
+        }
+    }
+
+    private static com.github.rutledgepaulv.qbuilders.conditions.Condition<?> playedGamesFilter(
+            String userId, FeaturedModFX featuredMod, java.time.Instant since) {
+        var player = ElideNavigator.qBuilder().string("player.id").eq(userId);
+        var withMod = featuredMod == null ? player
+                : player.and().string("game.featuredMod.technicalName").eq(featuredMod.getTechnicalName());
+        return since == null ? withMod : withMod.and().instant("scoreTime").after(since, false);
+    }
+
+    private ElideNavigatorOnCollection<GamePlayerStats> playedGamesRoute(String userId, FeaturedModFX featuredModFX) {
+        return playedGamesRoute(userId, featuredModFX, null);
+    }
+
+    private ElideNavigatorOnCollection<GamePlayerStats> playedGamesRoute(String userId, FeaturedModFX featuredModFX,
+                                                                         java.time.Instant since) {
         log.debug("Searching for games played by player id: {}", userId);
         ElideNavigatorOnCollection<GamePlayerStats> navigator = ElideNavigator.of(GamePlayerStats.class)
                 .collection()
@@ -253,13 +336,8 @@ public class UserService {
                 .addInclude("ratingChanges")
                 .addInclude("ratingChanges.leaderboard")
                 .addSortingRule("scoreTime", false);
-        if (featuredModFX != null) {
-            navigator.setFilter(ElideNavigator.qBuilder().string("game.featuredMod.technicalName").eq(featuredModFX.getTechnicalName())
-                    .and().string("player.id").eq(userId));
-        } else {
-            navigator.setFilter(ElideNavigator.qBuilder().string("player.id").eq(userId));
-        }
-        return fafApi.getPage(GamePlayerStats.class, navigator, 1000, page, Collections.emptyMap());
+        navigator.setFilter(playedGamesFilter(userId, featuredModFX, since));
+        return navigator;
     }
 
     public List<GamePlayerStats> getLastHundredPlayedGames(@NotNull String userId, int page) {

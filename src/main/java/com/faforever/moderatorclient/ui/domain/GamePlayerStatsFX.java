@@ -1,6 +1,7 @@
 package com.faforever.moderatorclient.ui.domain;
 
 import com.faforever.commons.api.dto.Faction;
+import com.faforever.commons.api.dto.GameOutcome;
 import javafx.beans.binding.Bindings;
 import javafx.collections.ListChangeListener;
 import javafx.beans.property.BooleanProperty;
@@ -21,6 +22,7 @@ public class GamePlayerStatsFX extends AbstractEntityFX {
     private final ObjectProperty<Byte> startSpot;
     private final ObjectProperty<Byte> score;
     private final ObjectProperty<OffsetDateTime> scoreTime;
+    private final ObjectProperty<GameOutcome> result;
     private final ObjectProperty<GameFX> game;
     private final ObjectProperty<PlayerFX> player;
     private final ObjectProperty<Number> ratingChange;
@@ -36,6 +38,7 @@ public class GamePlayerStatsFX extends AbstractEntityFX {
         startSpot = new SimpleObjectProperty<>();
         score = new SimpleObjectProperty<>();
         scoreTime = new SimpleObjectProperty<>();
+        result = new SimpleObjectProperty<>();
         game = new SimpleObjectProperty<>();
         player = new SimpleObjectProperty<>();
         leaderboardRatingJournals = FXCollections.observableArrayList();
@@ -186,6 +189,18 @@ public class GamePlayerStatsFX extends AbstractEntityFX {
 
     public ObjectProperty<OffsetDateTime> scoreTimeProperty() {
         return scoreTime;
+    }
+
+    public GameOutcome getResult() {
+        return result.get();
+    }
+
+    public void setResult(GameOutcome result) {
+        this.result.set(result);
+    }
+
+    public ObjectProperty<GameOutcome> resultProperty() {
+        return result;
     }
 
     public GameFX getGame() {

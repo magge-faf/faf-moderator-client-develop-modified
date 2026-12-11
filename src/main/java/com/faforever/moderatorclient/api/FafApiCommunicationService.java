@@ -447,6 +447,31 @@ public class FafApiCommunicationService {
         }
     }
 
+    /**
+     * Total number of records matching the route's filter, from Elide's {@code page[totals]} meta (one record is
+     * fetched). Empty when the API does not report a total.
+     */
+    @SneakyThrows
+    public <T extends ElideEntity> OptionalLong count(ElideNavigatorOnCollection<T> routeBuilder) {
+        checkRateLimit();
+        authorizedLatch.await();
+        String route = routeBuilder.pageSize(1).pageNumber(1).build() + "&page[totals]";
+        log.debug("Sending API count request: {}", route);
+        HttpHeaders headers = new HttpHeaders();
+        headers.setAccept(List.of(MediaType.parseMediaType("application/vnd.api+json")));
+        ResponseEntity<String> response = restTemplate.exchange(route, HttpMethod.GET, new HttpEntity<>(headers),
+                String.class, Collections.emptyMap());
+        com.fasterxml.jackson.databind.JsonNode total;
+        try {
+            total = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(response.getBody()).path("meta").path("page").path("totalRecords");
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            log.warn("Could not parse API count response for route '{}'", route, e);
+            return OptionalLong.empty();
+        }
+        return total.isNumber() ? OptionalLong.of(total.asLong()) : OptionalLong.empty();
+    }
+
     private static boolean isInterruptedRequest(Throwable throwable) {
         for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
             if (cause instanceof InterruptedException

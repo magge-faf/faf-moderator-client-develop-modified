@@ -1,0 +1,37 @@
+/* Game analysis rating chart. Classes instead of per-point inline styles: thousands of points share one parse. */
+.chart-line-symbol.rating-point {
+    -fx-background-radius: 4px;
+    -fx-padding: 3px;
+}
+
+.chart-line-symbol.rating-point.rating-point-win {
+    -fx-background-color: #1b1d20, #43d65a;
+    -fx-background-insets: 0, 1;
+}
+
+.chart-line-symbol.rating-point.rating-point-loss {
+    -fx-background-color: #1b1d20, #ff4d4d;
+    -fx-background-insets: 0, 1;
+}
+
+.chart-line-symbol.rating-point.rating-point-selected {
+    -fx-effect: dropshadow(gaussian, white, 6, 0.9, 0, 0);
+}
+
+/* Time window slider: accent track and thumb so it reads as a control, not a separator */
+.pan-slider .track {
+    -fx-background-color: #3a5f8a;
+    -fx-background-radius: 3px;
+    -fx-pref-height: 6px;
+}
+
+.pan-slider .thumb {
+    -fx-background-color: #1b1d20, #4a9eff;
+    -fx-background-insets: 0, 1;
+    -fx-background-radius: 3px;
+    -fx-padding: 7px 14px;
+}
+
+.pan-slider:disabled {
+    -fx-opacity: 0.45;
+}
