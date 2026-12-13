@@ -143,6 +143,67 @@ class GameHistoryPatternsTest {
         assertEquals(1, coPlayers.get(1).asAlly);
         assertEquals(1, coPlayers.get(1).lossesWithAlly);
     }
+
+    @Test
+    void sumsTheRatingGainOfOpponentsOnly() {
+        List<TargetGame<String>> games = List.of(new TargetGame<>("a", "1", 2, false), new TargetGame<>("b", "2", 2, false));
+        List<Participant> participants = List.of(
+                new Participant("1", "rival", "Rival", 3, 1500.0, 100.0, 12),
+                new Participant("2", "rival", "Rival", 3, 1510.0, 100.0, 9),
+                new Participant("1", "mate", "Mate", 2, 1500.0, 100.0, -11),
+                new Participant("2", null, null, 3, null, null, null));
+
+        var coPlayers = GameHistoryPatterns.coPlayers(games, participants, "me");
+
+        assertEquals(List.of("rival", "mate"), coPlayers.stream().map(c -> c.playerId).toList());
+        assertEquals(21, coPlayers.getFirst().gainAsOpponent);
+        assertEquals(0, coPlayers.get(1).gainAsOpponent);
+    }
+
+    @Test
+    void binomialTailMatchesClosedForms() {
+        assertEquals(Math.pow(0.5, 32), GameHistoryPatterns.binomialAtMost(32, 0, 0.5), 1e-20);
+        assertEquals(1.0, GameHistoryPatterns.binomialAtMost(10, 10, 0.3), 1e-12);
+        // P(X <= 1), n = 3, p = 0.5: (1 + 3) / 8
+        assertEquals(0.5, GameHistoryPatterns.binomialAtMost(3, 1, 0.5), 1e-12);
+        assertEquals(0.0, GameHistoryPatterns.binomialAtMost(5, -1, 0.5));
+    }
+
+    @Test
+    void poissonBinomialTailEqualsBinomialForEqualChances() {
+        List<Double> chances = java.util.Collections.nCopies(20, 0.55);
+        for (int k = 0; k <= 20; k++) {
+            assertEquals(GameHistoryPatterns.binomialAtMost(20, k, 0.55), GameHistoryPatterns.atMostWins(chances, k), 1e-12);
+        }
+        // Two games at 0.9 and 0.2: no win = 0.1 * 0.8
+        assertEquals(0.08, GameHistoryPatterns.atMostWins(List.of(0.9, 0.2), 0), 1e-12);
+    }
+
+    @Test
+    void teamOddsFavourTheStrongerTeamAndSkipOtherGames() {
+        List<Participant> game = List.of(
+                new Participant("1", "a", "A", 2, 1800.0, 80.0, null),
+                new Participant("1", "b", "B", 2, 1700.0, 80.0, null),
+                new Participant("1", "c", "C", 3, 1500.0, 80.0, null),
+                new Participant("1", "d", "D", 3, 1400.0, 80.0, null));
+
+        var odds = GameHistoryPatterns.teamOdds(game, 2).orElseThrow();
+        // 600 mean difference over sqrt(4 * 250^2 + 4 * 80^2) = 525 spread
+        assertEquals(GameHistoryPatterns.normalCdf(600 / Math.sqrt(4 * 250.0 * 250 + 4 * 80.0 * 80)), odds.winProbability(), 1e-12);
+        assertTrue(odds.winProbability() > 0.85);
+        assertEquals(1510, odds.ownAverage(), 1e-9);
+        assertEquals(1210, odds.enemyAverage(), 1e-9);
+        assertEquals(1 - odds.winProbability(), GameHistoryPatterns.teamOdds(game, 3).orElseThrow().winProbability(), 1e-6);
+
+        List<Participant> threeTeams = new ArrayList<>(game);
+        threeTeams.add(new Participant("1", "e", "E", 4, 1500.0, 80.0, null));
+        assertTrue(GameHistoryPatterns.teamOdds(threeTeams, 2).isEmpty());
+        List<Participant> unratedAi = new ArrayList<>(game);
+        unratedAi.add(new Participant("1", null, null, 3, null, null, null));
+        assertTrue(GameHistoryPatterns.teamOdds(unratedAi, 2).isEmpty());
+        assertTrue(GameHistoryPatterns.teamOdds(game, GameHistoryPatterns.NO_TEAM).isEmpty());
+    }
+
     @Test
     void linearSwingSearchMatchesThePairwiseScan() {
         java.util.Random random = new java.util.Random(221);
