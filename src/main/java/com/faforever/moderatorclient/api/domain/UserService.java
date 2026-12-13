@@ -278,7 +278,7 @@ public class UserService {
     }
 
     /**
-     * Loads every player of the given games (player and game ids only), in batches to keep the filter URL short.
+     * Loads every player of the given games with their rating changes, in batches to keep the filter URL short.
      */
     public List<GamePlayerStats> getGameParticipants(@NotNull Collection<String> gameIds, IntConsumer processedGamesConsumer) {
         final int batchSize = 50;
@@ -290,6 +290,7 @@ public class UserService {
                     .collection()
                     .addInclude("game")
                     .addInclude("player")
+                    .addInclude("ratingChanges")
                     .setFilter(ElideNavigator.qBuilder().string("game.id").in(new ArrayList<>(batch)));
             participants.addAll(fafApi.getAll(GamePlayerStats.class, route));
             processedGamesConsumer.accept(from + batch.size());

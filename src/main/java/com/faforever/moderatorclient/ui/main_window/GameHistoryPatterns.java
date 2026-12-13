@@ -192,7 +192,99 @@ final class GameHistoryPatterns {
     record TargetGame<T>(T item, String gameId, Integer team, Boolean won) {
     }
 
-    record Participant(String gameId, String playerId, String login, Integer team) {
+    /**
+     * One player of a game. {@code playerId} is null for AI players. The rating fields are null when the game was
+     * unrated or the rating was not loaded; {@code ratingChange} is in displayed rating (mean - 3 * deviation).
+     */
+    record Participant(String gameId, String playerId, String login, Integer team,
+                       Double meanBefore, Double deviationBefore, Integer ratingChange) {
+        Participant(String gameId, String playerId, String login, Integer team) {
+            this(gameId, playerId, login, team, null, null, null);
+        }
+    }
+
+    /** FAF's TrueSkill performance spread (beta), half the starting deviation of 500. */
+    static final double TRUESKILL_BETA = 250;
+
+    /**
+     * Win chance of {@code ownTeam} before the game, and both teams' average displayed rating.
+     */
+    record TeamOdds(double winProbability, double ownAverage, double enemyAverage) {
+    }
+
+    /**
+     * TrueSkill win chance of {@code ownTeam} against the other team, from every player's rating before the game.
+     * Empty unless the game has exactly two real teams (no FFA team), {@code ownTeam} is one of them and every
+     * player, AI included, has a rating.
+     */
+    static Optional<TeamOdds> teamOdds(Collection<Participant> players, Integer ownTeam) {
+        if (ownTeam == null || ownTeam == NO_TEAM || players.isEmpty()) return Optional.empty();
+        double ownMean = 0, enemyMean = 0, varianceSum = 0, ownDisplayed = 0, enemyDisplayed = 0;
+        int own = 0, enemy = 0;
+        Integer enemyTeam = null;
+        for (Participant p : players) {
+            if (p.team() == null || p.team() == NO_TEAM || p.meanBefore() == null || p.deviationBefore() == null) {
+                return Optional.empty();
+            }
+            double displayed = p.meanBefore() - 3 * p.deviationBefore();
+            if (p.team().equals(ownTeam)) {
+                ownMean += p.meanBefore();
+                ownDisplayed += displayed;
+                own++;
+            } else {
+                if (enemyTeam != null && !enemyTeam.equals(p.team())) return Optional.empty();
+                enemyTeam = p.team();
+                enemyMean += p.meanBefore();
+                enemyDisplayed += displayed;
+                enemy++;
+            }
+            varianceSum += p.deviationBefore() * p.deviationBefore();
+        }
+        if (own == 0 || enemy == 0) return Optional.empty();
+        double spread = Math.sqrt((own + enemy) * TRUESKILL_BETA * TRUESKILL_BETA + varianceSum);
+        return Optional.of(new TeamOdds(normalCdf((ownMean - enemyMean) / spread), ownDisplayed / own, enemyDisplayed / enemy));
+    }
+
+    /** Standard normal CDF (Abramowitz-Stegun 7.1.26, error below 1.5e-7). */
+    static double normalCdf(double z) {
+        double x = Math.abs(z) / Math.sqrt(2);
+        double t = 1 / (1 + 0.3275911 * x);
+        double erf = 1 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+                * Math.exp(-x * x);
+        return z >= 0 ? (1 + erf) / 2 : (1 - erf) / 2;
+    }
+
+    /** Chance of at most {@code k} wins in {@code n} games when each is won with probability {@code p}. */
+    static double binomialAtMost(int n, int k, double p) {
+        if (k < 0) return 0;
+        if (k >= n) return 1;
+        if (p <= 0) return 1;
+        if (p >= 1) return 0;
+        double logP = Math.log(p);
+        double logQ = Math.log1p(-p);
+        double logChoose = 0;
+        double sum = 0;
+        for (int i = 0; i <= k; i++) {
+            if (i > 0) logChoose += Math.log(n - i + 1) - Math.log(i);
+            sum += Math.exp(logChoose + i * logP + (n - i) * logQ);
+        }
+        return Math.min(1, sum);
+    }
+
+    /** Chance of at most {@code k} wins when game i is won with probability {@code probabilities.get(i)}. */
+    static double atMostWins(List<Double> probabilities, int k) {
+        if (k < 0) return 0;
+        if (k >= probabilities.size()) return 1;
+        double[] wins = new double[k + 1];
+        wins[0] = 1;
+        for (double p : probabilities) {
+            for (int j = k; j >= 0; j--) {
+                wins[j] = wins[j] * (1 - p) + (j > 0 ? wins[j - 1] * p : 0);
+            }
+        }
+        double sum = 0;
+        for (double w : wins) sum += w;
+        return Math.min(1, sum);
     }
 
     static final class CoPlayer<T> {
@@ -205,6 +297,8 @@ final class GameHistoryPatterns {
         int lossesWithAlly;
         int winsAgainst;
         int lossesAgainst;
+        /** Sum of this player's rating change in the games they played against the analyzed player. */
+        int gainAsOpponent;
 
         CoPlayer(String playerId, String login) {
             this.playerId = playerId;
@@ -245,6 +339,7 @@ final class GameHistoryPatterns {
                 if (Boolean.FALSE.equals(game.won())) coPlayer.lossesWithAlly++;
             } else {
                 coPlayer.asOpponent++;
+                if (participant.ratingChange() != null) coPlayer.gainAsOpponent += participant.ratingChange();
                 if (Boolean.TRUE.equals(game.won())) coPlayer.winsAgainst++;
                 if (Boolean.FALSE.equals(game.won())) coPlayer.lossesAgainst++;
             }
