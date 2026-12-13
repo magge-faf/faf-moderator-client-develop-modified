@@ -3753,7 +3753,9 @@ public class UserManagementController implements Controller<SplitPane> {
         };
         Tab dropFlagsTab = new Tab("Drop Flags", buildDropFlagsTab(games, runAnalysis, showOnChart,
                 selectedDropGames, selectedGames, () -> checkCoPlayers.accept(SCOPE_DROP)));
-        Tab reportedTab = new Tab("Reported Games", buildReportedGamesTab(dialog, player, games, showOnChart,
+        // Games before this were not loaded (null: the whole history is loaded)
+        OffsetDateTime loadedFrom = days == null ? null : OffsetDateTime.now().minusDays(days);
+        Tab reportedTab = new Tab("Reported Games", buildReportedGamesTab(dialog, player, games, loadedFrom, showOnChart,
                 reportedGames, selectedGames, () -> checkCoPlayers.accept(SCOPE_REPORTED), participantCache));
         tabPane.getTabs().setAll(chartTab, indicatorsTab, reportedTab, dropFlagsTab, swingTab, coPlayersTab, desyncTab, thresholdsTab);
         tabPane.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
@@ -4519,6 +4521,7 @@ public class UserManagementController implements Controller<SplitPane> {
      * to, how big the loss was compared to all others, that day's session) before watching replays.
      */
     private VBox buildReportedGamesTab(Dialog<?> dialog, PlayerFX player, List<GamePlayerStatsFX> newestFirst,
+                                       OffsetDateTime loadedFrom,
                                        java.util.function.Consumer<List<GamePlayerStatsFX>> showOnChart,
                                        ObjectProperty<List<GamePlayerStatsFX>> reportedGames,
                                        ObjectProperty<List<GamePlayerStatsFX>> selectedGames,
@@ -4624,7 +4627,7 @@ public class UserManagementController implements Controller<SplitPane> {
                 }
                 blocks.add(new AbstractMap.SimpleImmutableEntry<>(g, text.toString()));
             }
-            String summary = reportedGamesSummary(found, ids.size(), newestFirst);
+            String summary = reportedGamesSummary(found, ids.size(), newestFirst, loadedFrom);
             String footer = found.size() > 1 ? String.format("%d of %d reported games found. Next: Check Shared Players for "
                     + "someone in all of them (Share = 100%%), then watch the replays.%n", found.size(), ids.size()) : "";
             java.util.function.BiFunction<String, Map<GamePlayerStatsFX, String>, String> render = (oddsSection, oddsLines) -> {
@@ -4683,10 +4686,12 @@ public class UserManagementController implements Controller<SplitPane> {
         return change == null || change.intValue() == 0 ? null : change.intValue() > 0;
     }
 
-    /** "35%" for ordinary chances, "1 in 4,300,000" for small ones. */
+    /** "35%" for ordinary chances, "1 in 4,300,000" for small ones, "2.3e-15" below one in a billion. */
     private static String formatChance(double p) {
         if (p >= 0.01) return String.format("%.0f%%", p * 100);
         if (p <= 0) return "practically zero";
+        // The reciprocal of a tiny chance overflows to infinity (e.g. 1e-311)
+        if (p < 1e-9) return String.format("%.1e", p);
         return String.format("1 in %,.0f", 1 / p);
     }
 
@@ -4703,7 +4708,7 @@ public class UserManagementController implements Controller<SplitPane> {
      * {@value #REPORT_CONTEXT_DAYS} days before and after them, and how fast the rating came back.
      */
     private static String reportedGamesSummary(List<GamePlayerStatsFX> found, int requested,
-                                               List<GamePlayerStatsFX> newestFirst) {
+                                               List<GamePlayerStatsFX> newestFirst, OffsetDateTime loadedFrom) {
         if (found.isEmpty()) return "";
         StringBuilder text = new StringBuilder(String.format("SUMMARY of %d reported games (%d found)%n", requested, found.size()));
         Set<GamePlayerStatsFX> reported = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -4743,10 +4748,17 @@ public class UserManagementController implements Controller<SplitPane> {
                 }
             }
             DateTimeFormatter day = DateTimeFormatter.ofPattern("yyyy-MM-dd");
-            text.append("    ").append(periodLine(REPORT_CONTEXT_DAYS + " days before", before)).append('\n');
+            // Totals only cover what was loaded; say so when a window reaches past the loaded range or into the future
+            OffsetDateTime beforeStart = first.minusDays(REPORT_CONTEXT_DAYS);
+            String beforeLabel = REPORT_CONTEXT_DAYS + " days before" + (loadedFrom != null && loadedFrom.isAfter(beforeStart)
+                    ? (loadedFrom.isBefore(first) ? " (incomplete: loaded from " + loadedFrom.format(day) + ")"
+                    : " (not loaded)") : "");
+            String afterLabel = REPORT_CONTEXT_DAYS + " days after"
+                    + (last.plusDays(REPORT_CONTEXT_DAYS).isAfter(OffsetDateTime.now()) ? " (to date)" : "");
+            text.append("    ").append(periodLine(beforeLabel, before)).append('\n');
             text.append("    ").append(periodLine("Reported span " + first.format(day) + " → " + last.format(day)
                     + " (all games)", during)).append('\n');
-            text.append("    ").append(periodLine(REPORT_CONTEXT_DAYS + " days after", after)).append('\n');
+            text.append("    ").append(periodLine(afterLabel, after)).append('\n');
         }
         text.append(reportedRecovery(reported, newestFirst));
         return text.toString();
@@ -4766,6 +4778,11 @@ public class UserManagementController implements Controller<SplitPane> {
             }
         }
         if (points == null) return "";
+        // Position of every game in play order, so the report's real first and last game count even when unrated
+        Map<GamePlayerStatsFX, Integer> order = new IdentityHashMap<>();
+        for (int i = 0; i < newestFirst.size(); i++) order.put(newestFirst.get(i), newestFirst.size() - 1 - i);
+        int firstReported = reported.stream().mapToInt(order::get).min().orElseThrow();
+        int lastReported = reported.stream().mapToInt(order::get).max().orElseThrow();
         int firstIndex = -1, lastIndex = -1;
         for (int i = 0; i < points.size(); i++) {
             if (reported.contains(points.get(i).item())) {
@@ -4775,30 +4792,25 @@ public class UserManagementController implements Controller<SplitPane> {
         }
         int start = points.get(firstIndex).before();
         int end = points.get(lastIndex).after();
-        StringBuilder text = new StringBuilder(String.format("    %s: %d before the first reported game, %d after the last (%+d)",
-                leaderboard, start, end, end - start));
-        if (end >= start) {
-            text.append('\n');
-        } else if (lastIndex == points.size() - 1) {
-            text.append("; no rated games after it\n");
-        } else {
-            int back = -1;
-            for (int j = lastIndex + 1; j < points.size(); j++) {
-                if (points.get(j).after() >= start) {
-                    back = j;
-                    break;
-                }
-            }
-            if (back < 0) {
-                text.append(String.format("; not back to %d in the %d games since (now %d)%n",
-                        start, points.size() - 1 - lastIndex, points.getLast().after()));
-            } else {
-                OffsetDateTime when = points.get(back).time();
-                text.append(String.format("; back to %d after %d games%s%n", start, back - lastIndex,
-                        when == null ? "" : " (" + when.format(DateTimeFormatter.ofPattern("yyyy-MM-dd")) + ")"));
+        boolean startIsFirstGame = order.get(points.get(firstIndex).item()) == firstReported;
+        boolean endIsLastGame = order.get(points.get(lastIndex).item()) == lastReported;
+        StringBuilder text = new StringBuilder(String.format("    %s: %d %s, %d %s (%+d)", leaderboard,
+                start, startIsFirstGame ? "before the first reported game" : "before its first rated reported game",
+                end, endIsLastGame ? "after the last" : "after its last rated reported game", end - start));
+        if (end >= start) return text.append('\n').toString();
+        // Recovery only counts games played after the whole report, rated or not
+        List<GameHistoryPatterns.RatingPoint<GamePlayerStatsFX>> later = points.stream()
+                .filter(p -> order.get(p.item()) > lastReported).toList();
+        if (later.isEmpty()) return text.append("; no rated games after the report\n").toString();
+        for (int j = 0; j < later.size(); j++) {
+            if (later.get(j).after() >= start) {
+                OffsetDateTime when = later.get(j).time();
+                return text.append(String.format("; back to %d after %d games%s%n", start, j + 1,
+                        when == null ? "" : " (" + when.format(DateTimeFormatter.ofPattern("yyyy-MM-dd")) + ")")).toString();
             }
         }
-        return text.toString();
+        return text.append(String.format("; not back to %d in the %d games since (now %d)%n",
+                start, later.size(), later.getLast().after())).toString();
     }
 
     /**
@@ -4810,6 +4822,7 @@ public class UserManagementController implements Controller<SplitPane> {
         List<Double> chances = new ArrayList<>();
         int wins = 0;
         int favouriteLosses = 0;
+        boolean anyOdds = false;
         for (GamePlayerStatsFX g : found) {
             Boolean won = wonGame(g);
             Integer team = g.getTeam() == null ? null : g.getTeam().intValue();
@@ -4819,6 +4832,7 @@ public class UserManagementController implements Controller<SplitPane> {
                 continue;
             }
             double chance = odds.get().winProbability();
+            anyOdds = true;
             boolean lostAsFavourite = Boolean.FALSE.equals(won) && chance >= FAVOURITE_WIN_CHANCE;
             oddsLines.put(g, String.format("    Team odds: team avg %.0f vs %.0f, %.0f%% expected win%s",
                     odds.get().ownAverage(), odds.get().enemyAverage(), chance * 100,
@@ -4830,7 +4844,8 @@ public class UserManagementController implements Controller<SplitPane> {
         }
         StringBuilder text = new StringBuilder();
         if (chances.isEmpty()) {
-            text.append("    Team odds: none of the games is a rated game of two teams\n");
+            text.append(anyOdds ? "    Team odds: none of the games with odds has a win or loss result\n"
+                    : "    Team odds: none of the games is a rated game of two teams\n");
         } else {
             double expected = chances.stream().mapToDouble(Double::doubleValue).sum();
             text.append(String.format("    Team odds over %d games: expected %.1f wins, actual %d", chances.size(), expected, wins));
