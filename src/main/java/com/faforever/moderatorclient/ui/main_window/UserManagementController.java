@@ -3541,7 +3541,7 @@ public class UserManagementController implements Controller<SplitPane> {
         }
 
         String chartHint = "Click a point: start replay | Ctrl+click or Shift+drag: select | Right-click: copy IDs | "
-                + "Drag: zoom, double-click: reset | Green = win, red = loss";
+                + "Wheel or drag: zoom, double-click: reset | Green = win, red = loss";
         Label chartStatus = new Label(chartHint);
         chartStatus.setMaxWidth(Double.MAX_VALUE);
         RatingChartSelection chartSelection = new RatingChartSelection();
@@ -3671,6 +3671,14 @@ public class UserManagementController implements Controller<SplitPane> {
         // Double-click resets zoom to the full data range
         chart.setOnMouseClicked(e -> {
             if (e.getClickCount() == 2) rangeControls.showRange(axisMin, axisMax, true);
+        });
+        // Wheel zooms the time axis around the date under the cursor
+        chart.setOnScroll(e -> {
+            if (e.getDeltaY() == 0) return;
+            double notches = e.getDeltaY() / (e.getMultiplierY() == 0 ? 40 : e.getMultiplierY());
+            double anchor = xAxis.getValueForDisplay(xAxis.sceneToLocal(e.getSceneX(), e.getSceneY()).getX()).doubleValue();
+            rangeControls.zoomAt(anchor, Math.pow(0.8, notches));
+            e.consume();
         });
 
         // Non-modal and unowned: the client stays usable and the main window can be brought in front of the analysis
@@ -3895,6 +3903,20 @@ public class UserManagementController implements Controller<SplitPane> {
 
         HBox panRow() {
             return panRow;
+        }
+
+        /** Scales the time window by {@code factor} (below 1 zooms in), keeping {@code anchor} where it is on screen. */
+        void zoomAt(double anchor, double factor) {
+            double lower = xAxis.getLowerBound();
+            double upper = xAxis.getUpperBound();
+            double width = upper - lower;
+            if (width <= 0) return;
+            anchor = Math.max(lower, Math.min(upper, anchor));
+            double newWidth = Math.max(3600, Math.min(fullMax - fullMin, width * factor));
+            if (newWidth == width) return;
+            double from = anchor - (anchor - lower) * newWidth / width;
+            from = Math.max(fullMin, Math.min(fullMax - newWidth, from));
+            showRange(Math.round(from), Math.round(from + newWidth), true);
         }
 
         private void applyPickers() {
