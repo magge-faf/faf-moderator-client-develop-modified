@@ -70,6 +70,7 @@ import javafx.scene.canvas.Canvas;
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.image.Image;
 import javafx.embed.swing.SwingFXUtils;
+import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -167,6 +168,9 @@ public class ModerationReportController implements Controller<Region> {
     private final ReplayPausePointService replayPausePointService;
     public Button createReportForumReporterButton;
     public Button createReportForumOffenderButton;
+    public GridPane reportStatsGrid;
+    /** Coalesces list changes: loading adds reports one by one, the stats are counted once per batch. */
+    private final java.util.concurrent.atomic.AtomicBoolean reportStatsUpdatePending = new java.util.concurrent.atomic.AtomicBoolean();
     public TableColumn lastActivity;
     @FXML
     public Button copyModeratorEventsButton;
@@ -1810,6 +1814,7 @@ public class ModerationReportController implements Controller<Region> {
         editReportButton.disableProperty().bind(reportTableView.getSelectionModel().selectedItemProperty().isNull());
         initializeItemMapAndListeners();
         initializeReportTableView();
+        initializeReportStats();
         initializeUserTableView();
         Text messageTextNoSelection = new Text("Please select a report to view details.");
         chatLogTextFlow.getChildren().clear();
@@ -1951,6 +1956,74 @@ public class ModerationReportController implements Controller<Region> {
             }
         };
         itemMap.addListener(listener);
+    }
+
+    private void initializeReportStats() {
+        if (reportStatsGrid == null) {
+            return;
+        }
+        reportStatsGrid.getColumnConstraints().setAll(new ColumnConstraints(), new ColumnConstraints());
+        reportStatsGrid.getColumnConstraints().get(0).setHgrow(Priority.ALWAYS);
+        reportStatsGrid.getColumnConstraints().get(1).setHalignment(javafx.geometry.HPos.RIGHT);
+        javafx.collections.ListChangeListener<ModerationReportFX> changed = change -> scheduleReportStatsUpdate();
+        itemList.addListener(changed);
+        filteredItemList.addListener(changed);
+        scheduleReportStatsUpdate();
+    }
+
+    private void scheduleReportStatsUpdate() {
+        if (reportStatsUpdatePending.compareAndSet(false, true)) {
+            Platform.runLater(() -> {
+                reportStatsUpdatePending.set(false);
+                updateReportStats();
+            });
+        }
+    }
+
+    private void updateReportStats() {
+        List<ModerationReportFX> loaded = List.copyOf(itemList);
+        List<ModerationReportFX> shown = List.copyOf(filteredItemList);
+        Map<ModerationReportStatus, Long> byStatus = loaded.stream()
+                .filter(report -> report.getReportStatus() != null)
+                .collect(Collectors.groupingBy(ModerationReportFX::getReportStatus, Collectors.counting()));
+        java.time.OffsetDateTime now = java.time.OffsetDateTime.now();
+        long lastDay = loaded.stream().filter(report -> createdAfter(report, now.minusDays(1))).count();
+        long lastWeek = loaded.stream().filter(report -> createdAfter(report, now.minusDays(7))).count();
+
+        reportStatsGrid.getChildren().clear();
+        int row = 0;
+        row = addStatRow(row, "Loaded", loaded.size());
+        row = addStatRow(row, "Shown", shown.size());
+        row = addStatGap(row);
+        for (ModerationReportStatus status : ModerationReportStatus.values()) {
+            row = addStatRow(row, statusLabel(status), byStatus.getOrDefault(status, 0L));
+        }
+        row = addStatGap(row);
+        row = addStatRow(row, "Last 24 h", lastDay);
+        row = addStatRow(row, "Last 7 days", lastWeek);
+        addStatRow(row, "Last 30 days", loaded.stream().filter(report -> createdAfter(report, now.minusDays(30))).count());
+    }
+
+    private static boolean createdAfter(ModerationReportFX report, java.time.OffsetDateTime since) {
+        return report.getCreateTime() != null && report.getCreateTime().isAfter(since);
+    }
+
+    private static String statusLabel(ModerationReportStatus status) {
+        String name = status.name().toLowerCase(Locale.ROOT);
+        return Character.toUpperCase(name.charAt(0)) + name.substring(1);
+    }
+
+    private int addStatRow(int row, String name, long value) {
+        reportStatsGrid.addRow(row, new Label(name + ":"), new Label(String.valueOf(value)));
+        return row + 1;
+    }
+
+    /** An empty row between groups, so related counts read as one block. */
+    private int addStatGap(int row) {
+        Region gap = new Region();
+        gap.setMinHeight(4);
+        reportStatsGrid.add(gap, 0, row);
+        return row + 1;
     }
 
     private void initializeReportTableView() {
