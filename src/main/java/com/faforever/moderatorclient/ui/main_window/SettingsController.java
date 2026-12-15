@@ -44,6 +44,9 @@ public class SettingsController implements Controller<Pane> {
     private final ApplicationUpdateService applicationUpdateService;
     private final ReplayStorageService replayStorageService;
     private final ReplayPausePointService replayPausePointService;
+    private final com.faforever.moderatorclient.ui.NewFeatureBadgeService newFeatureBadgeService;
+    @FXML
+    public Label newFeatureBadgesStatusLabel;
 
     public VBox root;
     @FXML
@@ -709,6 +712,11 @@ public class SettingsController implements Controller<Pane> {
                 replayPauseModStatusLabel.setText(message);
             });
         });
+    }
+
+    public void onResetNewFeatureBadges() {
+        int shown = newFeatureBadgeService.resetBadges();
+        newFeatureBadgesStatusLabel.setText("Reset: " + shown + " badge(s) shown again.");
     }
 
     public void onOpenModsFolder() {

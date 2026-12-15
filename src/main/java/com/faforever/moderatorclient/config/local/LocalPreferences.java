@@ -557,6 +557,11 @@ public class LocalPreferences {
         List<String> mainTabOrder = new ArrayList<>();
         List<String> hiddenMainTabs = new ArrayList<>();
         boolean hideTabsWithoutPermission = true;
+        /** Release versions this install has run, oldest first; dev runs are not recorded. */
+        List<String> releaseVersionsRun = new ArrayList<>();
+        /** Feature id to the number of recorded release versions when its "New" badge was first shown. */
+        Map<String, Integer> newFeatureFirstSeen = new HashMap<>();
+        List<String> dismissedNewFeatures = new ArrayList<>();
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

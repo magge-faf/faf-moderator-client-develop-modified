@@ -78,6 +78,7 @@ public class MainController implements Controller<TabPane>, DisposableBean {
     private final ApplicationUpdateService applicationUpdateService;
     private final ReplayStorageService replayStorageService;
     private final ReplayPausePointService replayPausePointService;
+    private final NewFeatureBadgeService newFeatureBadgeService;
     public TabPane root;
     public Tab userManagementTab;
     public Tab matchmakerMapPoolTab;
@@ -182,10 +183,18 @@ public class MainController implements Controller<TabPane>, DisposableBean {
         if (settingsController != null) {
             settingsController.refreshMainTabLayoutSettings();
         }
+        newFeatureBadgeService.recordRunningVersion();
+        newFeatureBadgeService.decorate(allMainTabs);
         selectActiveTab();
+        if (changelogTab.isSelected()) {
+            newFeatureBadgeService.changelogOpened();
+        }
         root.getSelectionModel().selectedItemProperty().addListener((obs, oldTab, newTab) -> {
             if (newTab != null && newTab.getId() != null) {
                 localPreferences.getUi().setLastMainTab(newTab.getId());
+            }
+            if (newTab == changelogTab) {
+                newFeatureBadgeService.changelogOpened();
             }
         });
     }

@@ -73,7 +73,7 @@
                 </VBox>
 
                 <VBox spacing="10" styleClass="settings-section">
-                    <Label styleClass="settings-section-title" text="Replay Pause Points"/>
+                    <Label fx:id="replayPausePointsTitleLabel" styleClass="settings-section-title" text="Replay Pause Points"/>
                     <Label styleClass="settings-help" wrapText="true"
                            text="Start Replay in Reports passes the report's incident timecode to the game mod 'Replay Pause Points', which pauses the replay there. Install Mod copies it into the FA mods folder and enables it in Game.prefs (Forged Alliance must be closed). Start Replay re-enables it if it was switched off, and Mordor updates an enabled, older copy when it starts. Disable 'Pause replays at time' if you use it, to avoid two panels."/>
                     <CheckBox fx:id="autoPauseReplayAtIncidentCheckBox" mnemonicParsing="false"
@@ -101,6 +101,16 @@
                         <Button mnemonicParsing="false" onAction="#onOpenModsFolder" text="Open Mods Folder"/>
                     </HBox>
                     <Label fx:id="replayPauseModStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
+                </VBox>
+
+                <VBox spacing="10" styleClass="settings-section">
+                    <Label styleClass="settings-section-title" text="Debug"/>
+                    <Label styleClass="settings-help" wrapText="true"
+                           text="Shows every 'New' badge again, as on first start, including ones you clicked away."/>
+                    <HBox spacing="8" styleClass="settings-action-row">
+                        <Button mnemonicParsing="false" onAction="#onResetNewFeatureBadges" text="Reset New Badges"/>
+                    </HBox>
+                    <Label fx:id="newFeatureBadgesStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
                 </VBox>
                 </VBox>
 

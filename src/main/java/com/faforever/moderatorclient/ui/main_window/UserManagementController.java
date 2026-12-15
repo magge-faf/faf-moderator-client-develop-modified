@@ -202,6 +202,7 @@ public class UserManagementController implements Controller<SplitPane> {
     private final StringBuilder logOutput = new StringBuilder();
     private final ThreadLocal<StringBuilder> bulkLookupLogBuffer = new ThreadLocal<>();
     private final UiService uiService;
+    private final com.faforever.moderatorclient.ui.NewFeatureBadgeService newFeatureBadgeService;
     private final PlatformService platformService;
     private final UserService userService;
     private final AvatarService avatarService;
@@ -580,6 +581,7 @@ public class UserManagementController implements Controller<SplitPane> {
                 playerFX -> ViewHelper.loadForceRenameDialog(uiService, playerFX), true, communicationService, userService, uiService, searchHighlightTerm);
         // Same action as the button in Last Games: uses its featured mod filter and game count
         MenuItem openGameAnalysisMenuItem = new MenuItem("Open Game Analysis");
+        newFeatureBadgeService.decorate(openGameAnalysisMenuItem, NewFeatureBadgeService.GAME_ANALYSIS_FEATURE);
         openGameAnalysisMenuItem.disableProperty().bind(Bindings.or(
                 Bindings.size(userSearchTableView.getSelectionModel().getSelectedItems()).isNotEqualTo(1),
                 openGameAnalysisButton.disableProperty()));
