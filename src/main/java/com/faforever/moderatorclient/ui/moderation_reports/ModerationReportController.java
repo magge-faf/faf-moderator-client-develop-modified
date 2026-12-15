@@ -173,6 +173,12 @@ public class ModerationReportController implements Controller<Region> {
     @FXML
     public Button copyChatLogButtonOffenderOnly;
     @FXML
+    public Button copyAllForAiButton;
+    /** Pieces of the "Copy All for AI" text for the selected game; null until that part has loaded. */
+    private String aiChatLog;
+    private String aiModeratorEvents;
+    private String aiPrompt;
+    @FXML
     public Text moderatorStatisticsLastWeekText;
     @FXML
     public Text moderatorStatisticsThisWeekText;
@@ -307,6 +313,10 @@ public class ModerationReportController implements Controller<Region> {
     public CheckBox enableManualReplayLookupCheckBox;
     @FXML
     public CheckBox showOpenLogsInNotepadPlusPlusButtonCheckBox;
+    public CheckBox showCopyChatLogButtonCheckBox;
+    public CheckBox showCopyChatOffenderButtonCheckBox;
+    public CheckBox showCopyModeratorEventsButtonCheckBox;
+    public CheckBox showCopyAllForAiButtonCheckBox;
     @FXML
     public CheckBox showReportPlayerRoleLabelsCheckBox;
     @FXML
@@ -343,7 +353,30 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     public void onCopyChatLog() {
-        setSysClipboardText(copyChatLogButton.getId());
+        copyWithFeedback(copyChatLogButton, copyChatLogButton.getId());
+    }
+
+    private static final String COPIED_TEXT = "Copied";
+
+    /** Copies the text and briefly shows "Copied" on the button; nothing happens while the content is not loaded. */
+    private void copyWithFeedback(Button button, String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        setSysClipboardText(text);
+        String label = button.getText();
+        if (COPIED_TEXT.equals(label)) {
+            return; // second click while the feedback still shows; the first click restores the label
+        }
+        button.setText(COPIED_TEXT);
+        PauseTransition pause = new PauseTransition(Duration.millis(1000));
+        // a report switch may relabel the button meanwhile ("Loading ..."): only undo our own label
+        pause.setOnFinished(e -> {
+            if (COPIED_TEXT.equals(button.getText())) {
+                button.setText(label);
+            }
+        });
+        pause.play();
     }
 
     public void onOpenLogsInNotepadPlusPlus() {
@@ -381,11 +414,42 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     public void onCopyChatLogButtonOffenderOnly() {
-        setSysClipboardText(copyChatLogButtonOffenderOnly.getId());
+        copyWithFeedback(copyChatLogButtonOffenderOnly, copyChatLogButtonOffenderOnly.getId());
     }
 
     public void onCopyModeratorEvents() {
-        setSysClipboardText(copyModeratorEventsButton.getId());
+        copyWithFeedback(copyModeratorEventsButton, copyModeratorEventsButton.getId());
+    }
+
+    public void onCopyAllForAi() {
+        if (aiChatLog == null || aiModeratorEvents == null) {
+            return;
+        }
+        copyWithFeedback(copyAllForAiButton, buildAllForAiText(aiChatLog, aiModeratorEvents, aiPrompt));
+    }
+
+    /** Full chat log, then every moderator event, then the AI prompt last so it reads as the instruction. */
+    static String buildAllForAiText(String chatLog, String moderatorEvents, String prompt) {
+        StringBuilder text = new StringBuilder(chatLog.stripTrailing())
+                .append("\n\nMODERATOR EVENTS\n\n")
+                .append(moderatorEvents.isBlank() ? "(none)" : moderatorEvents.strip());
+        if (prompt != null && !prompt.isBlank()) {
+            text.append("\n\n").append(prompt.strip());
+        }
+        return text.append("\n").toString();
+    }
+
+    private void resetCopyAllForAi() {
+        aiChatLog = null;
+        aiModeratorEvents = null;
+        aiPrompt = null;
+        refreshCopyAllForAiState();
+    }
+
+    private void refreshCopyAllForAiState() {
+        boolean ready = aiChatLog != null && aiModeratorEvents != null;
+        copyAllForAiButton.setDisable(!ready);
+        copyAllForAiButton.setText(ready ? "Copy All for AI" : "All for AI n/a");
     }
 
     public void onCopyReporterIdButton() {
@@ -1211,6 +1275,7 @@ public class ModerationReportController implements Controller<Region> {
         copyChatLogButtonOffenderOnly.setId("");
         copyModeratorEventsButton.setText("Moderator Events n/a");
         copyModeratorEventsButton.setId("");
+        resetCopyAllForAi();
         copyGameIdButton.setText("Game ID n/a");
         copyGameIdButton.setId("");
         startReplayButton.setText("Replay n/a");
@@ -1753,6 +1818,7 @@ public class ModerationReportController implements Controller<Region> {
         addReportToolPreferenceListeners();
         refreshManualReplayLookupVisibility();
         refreshOpenLogsInNotepadPlusPlusVisibility();
+        refreshCopyButtonVisibility();
         refreshReportPlayerRoleButtonText();
 
         if (fetchReportsOnStartupCheckBox.isSelected()) {
@@ -1865,6 +1931,10 @@ public class ModerationReportController implements Controller<Region> {
                 refreshManualReplayLookupVisibility());
         showOpenLogsInNotepadPlusPlusButtonCheckBox.selectedProperty().addListener((obs, oldValue, newValue) ->
                 refreshOpenLogsInNotepadPlusPlusVisibility());
+        for (CheckBox checkBox : List.of(showCopyChatLogButtonCheckBox, showCopyChatOffenderButtonCheckBox,
+                showCopyModeratorEventsButtonCheckBox, showCopyAllForAiButtonCheckBox)) {
+            checkBox.selectedProperty().addListener((obs, oldValue, newValue) -> refreshCopyButtonVisibility());
+        }
         showReportPlayerRoleLabelsCheckBox.selectedProperty().addListener((obs, oldValue, newValue) ->
                 refreshReportPlayerRoleButtonText());
     }
@@ -2272,6 +2342,8 @@ public class ModerationReportController implements Controller<Region> {
         copyChatLogButtonOffenderOnly.setId("");
         copyModeratorEventsButton.setText("Loading Moderator Events");
         copyModeratorEventsButton.setId("");
+        resetCopyAllForAi();
+        copyAllForAiButton.setText("Loading All for AI");
         openLogsInNotepadPlusPlusButton.setDisable(true);
         chatLogTextFlow.getChildren().setAll(new Text("Loading Replay ID " + gameId + "..."));
         moderatorEventTextFlow.getChildren().setAll(new Text("Loading Replay ID " + gameId + "..."));
@@ -2424,6 +2496,8 @@ public class ModerationReportController implements Controller<Region> {
             replayTimeline = new ReplayTimeline(gameId, timeline, reporterName, offenderName);
             copyModeratorEventsButton.setId(moderatorEventsLog);
             copyModeratorEventsButton.setText("Copy Moderator Events");
+            aiModeratorEvents = moderatorEventsLog;
+            refreshCopyAllForAiState();
             refreshOpenLogsInNotepadPlusPlusVisibility();
             moderatorEventTextFlow.getChildren().clear();
             updateModeratorEventToColorTextFlow(moderatorEventTextFlow, moderatorEventsLog,
@@ -2543,6 +2617,7 @@ public class ModerationReportController implements Controller<Region> {
             copyChatLogButtonOffenderOnly.setId("");
             copyModeratorEventsButton.setText("Moderator Events n/a");
             copyModeratorEventsButton.setId("");
+            resetCopyAllForAi();
             chatLogTextFlow.getChildren().clear();
             Text headerText = new Text(header);
             Text messageText = new Text(message);
@@ -2611,6 +2686,7 @@ public class ModerationReportController implements Controller<Region> {
                 List<PaintingBrushStroke> paintingStrokes = extractPaintingStrokes(replayDataParser);
                 ReplayTimelineData replayTimelineData = extractReplayTimeline(replayDataParser);
                 List<ReplayDetailEntry> replayDetailEntries = extractReplayDetailEntries(replayDataParser);
+                String chatLogWithoutPrompt = chatLogFiltered.toString();
                 chatLogFiltered.append("\n").append(promptAI);
 
                 for (String line : filteredChatLog.split("\n")) {
@@ -2627,6 +2703,9 @@ public class ModerationReportController implements Controller<Region> {
                     }
                     copyChatLogButton.setId(chatLogFiltered.toString());
                     copyChatLogButton.setText("Copy Chat Log");
+                    aiChatLog = chatLogWithoutPrompt;
+                    aiPrompt = promptAI;
+                    refreshCopyAllForAiState();
                     refreshOpenLogsInNotepadPlusPlusVisibility();
 
                     copyChatLogButtonOffenderOnly.setText("Copy Chat Offender");
@@ -4687,6 +4766,19 @@ public class ModerationReportController implements Controller<Region> {
         getModeratorEventsForReplayIdTextField.setManaged(visible);
         getModeratorEventsReplayIdButton.setVisible(visible);
         getModeratorEventsReplayIdButton.setManaged(visible);
+    }
+
+    private void refreshCopyButtonVisibility() {
+        LocalPreferences.TabReports tabReports = localPreferences.getTabReports();
+        showNode(copyChatLogButton, tabReports.isShowCopyChatLogButtonCheckBox());
+        showNode(copyChatLogButtonOffenderOnly, tabReports.isShowCopyChatOffenderButtonCheckBox());
+        showNode(copyModeratorEventsButton, tabReports.isShowCopyModeratorEventsButtonCheckBox());
+        showNode(copyAllForAiButton, tabReports.isShowCopyAllForAiButtonCheckBox());
+    }
+
+    private static void showNode(javafx.scene.Node node, boolean visible) {
+        node.setVisible(visible);
+        node.setManaged(visible);
     }
 
     private void refreshOpenLogsInNotepadPlusPlusVisibility() {

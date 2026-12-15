@@ -705,6 +705,10 @@ public class LocalPreferences {
         boolean fetchReportsOnStartupCheckBox = true;
         boolean enableManualReplayLookupCheckBox = false;
         boolean showOpenLogsInNotepadPlusPlusButtonCheckBox = false;
+        boolean showCopyChatLogButtonCheckBox = true;
+        boolean showCopyChatOffenderButtonCheckBox = true;
+        boolean showCopyModeratorEventsButtonCheckBox = true;
+        boolean showCopyAllForAiButtonCheckBox = true;
         boolean showReportPlayerRoleLabelsCheckBox = true;
         boolean autoSearchReportedAccountInUserManagementCheckBox = false;
 
