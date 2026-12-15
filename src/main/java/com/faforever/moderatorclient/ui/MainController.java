@@ -16,6 +16,7 @@ import com.faforever.moderatorclient.config.ApplicationVersion;
 import com.faforever.moderatorclient.config.EnvironmentProperties;
 import com.faforever.moderatorclient.config.local.LocalPreferences;
 import com.faforever.moderatorclient.config.local.LocalPreferencesReaderWriter;
+import com.faforever.moderatorclient.replay.ReplayPausePointService;
 import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.update.ApplicationUpdateService;
 import com.faforever.moderatorclient.update.GithubRelease;
@@ -76,6 +77,7 @@ public class MainController implements Controller<TabPane>, DisposableBean {
     private final PlatformService platformService;
     private final ApplicationUpdateService applicationUpdateService;
     private final ReplayStorageService replayStorageService;
+    private final ReplayPausePointService replayPausePointService;
     public TabPane root;
     public Tab userManagementTab;
     public Tab matchmakerMapPoolTab;
@@ -151,6 +153,9 @@ public class MainController implements Controller<TabPane>, DisposableBean {
             allMainTabs.forEach(tab -> mainTabPermissionAvailable.put(tab, true));
         }
         replayStorageService.purgeReplayFilesIfEnabled();
+        Thread modUpdate = new Thread(replayPausePointService::updateModIfOutdated, "replay-pause-mod-update");
+        modUpdate.setDaemon(true);
+        modUpdate.start();
         initUserManagementTab();
         initMatchmakerMapPoolTab();
         initMapVaultTab();

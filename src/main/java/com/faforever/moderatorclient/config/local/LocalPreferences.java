@@ -655,6 +655,15 @@ public class LocalPreferences {
         boolean automaticConfigurationBackupsOnExitCheckBox = true;
         boolean autoPurgeTempReplaysOlderThanOneDayCheckBox = false;
 
+        // Replay pause points
+        boolean autoPauseReplayAtIncidentCheckBox = true;
+        boolean showReplayEventsInGameCheckBox = true;
+        boolean fastForwardToPausePointCheckBox = true;
+        boolean focusReportedPlayerInReplayCheckBox = true;
+        String replayPauseLeadInSecondsTextField = "0";
+        /** Empty: use the FAF client's vault folder. */
+        String faModsFolderTextField = "";
+
         // TitledPanes
 
     }
