@@ -27,6 +27,8 @@ class IncidentTimecodeParserTest {
             "around minute 18|1080",
             "~25|1500",
             "at 5:00 and again at 12:00|300",
+            "0:00 then 18:00|1080",
+            "00:00 - 0 min - 7.30|450",
             "first at 3 min, later 9:00|180",
             "10 min then 20 min|600",
             "17 26|1046",

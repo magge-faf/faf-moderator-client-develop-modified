@@ -486,7 +486,9 @@ public class ModerationReportController implements Controller<Region> {
             incidentTimecode = chosen.get();
         }
         ReplayTimeline timeline = replayTimeline;
-        boolean timelineMatches = timeline != null && Objects.equals(timeline.gameId(), gameId);
+        // several reports can share a game: the offender to watch belongs to the report, not the game
+        boolean timelineMatches = timeline != null && Objects.equals(timeline.gameId(), gameId)
+                && report != null && Objects.equals(timeline.reportId(), report.getId());
         List<ReplayPausePointService.TimelineEvent> events = timelineMatches ? timeline.events() : List.of();
         String focusPlayer = timelineMatches ? timeline.offenderReplayName() : null;
         replayLauncher.downloadAndOpen(gameId, incidentTimecode, events, focusPlayer,
@@ -2566,7 +2568,7 @@ public class ModerationReportController implements Controller<Region> {
             if (!isSelectedReportGame(reportId, gameId)) {
                 return;
             }
-            replayTimeline = new ReplayTimeline(gameId, timeline, reporterName, offenderName);
+            replayTimeline = new ReplayTimeline(reportId, gameId, timeline, reporterName, offenderName);
             copyModeratorEventsButton.setId(moderatorEventsLog);
             copyModeratorEventsButton.setText("Copy Moderator Events");
             aiModeratorEvents = moderatorEventsLog;
@@ -2582,10 +2584,10 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     /**
-     * The moderator events last shown for a game, handed to the replay so they can be listed in-game, and
-     * the reporter's and offender's names as the replay knows them, to show and focus them in-game.
+     * The moderator events last shown for a report's game, handed to the replay so they can be listed in-game,
+     * and the reporter's and offender's names as the replay knows them, to show and focus them in-game.
      */
-    private record ReplayTimeline(String gameId, List<ReplayPausePointService.TimelineEvent> events,
+    private record ReplayTimeline(String reportId, String gameId, List<ReplayPausePointService.TimelineEvent> events,
                                   String reporterReplayName, String offenderReplayName) {
     }
 

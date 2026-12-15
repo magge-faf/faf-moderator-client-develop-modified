@@ -99,7 +99,8 @@ public final class IncidentTimecodeParser {
             } else {
                 seconds = second < 60 ? first * 60 + second : null;
             }
-            if (seconds != null && seconds <= MAX_SECONDS) {
+            // "0:00" is a placeholder: skip it so a real time later in the text still counts
+            if (seconds != null && seconds > 0 && seconds <= MAX_SECONDS) {
                 return Optional.of(new Candidate(matcher.start(), new Timecode(seconds, matcher.group())));
             }
         }
@@ -111,7 +112,7 @@ public final class IncidentTimecodeParser {
         while (matcher.find()) {
             int minutes = Integer.parseInt(matcher.group(1));
             int seconds = Integer.parseInt(matcher.group(2));
-            if (seconds < 60 && minutes * 60 + seconds <= MAX_SECONDS) {
+            if (seconds < 60 && minutes * 60 + seconds > 0 && minutes * 60 + seconds <= MAX_SECONDS) {
                 return Optional.of(new Candidate(matcher.start(), new Timecode(minutes * 60 + seconds, matcher.group())));
             }
         }
@@ -138,7 +139,7 @@ public final class IncidentTimecodeParser {
             end = matcher.end();
             lastUnitSeconds = unitSeconds;
         }
-        if (start < 0 || total > MAX_SECONDS) {
+        if (start < 0 || total == 0 || total > MAX_SECONDS) {
             return Optional.empty();
         }
         return Optional.of(new Candidate(start, new Timecode(total, text.substring(start, end))));
