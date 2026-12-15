@@ -3,6 +3,7 @@ package com.faforever.moderatorclient.ui.main_window;
 import com.faforever.moderatorclient.config.local.LocalPreferences;
 import com.faforever.moderatorclient.config.local.LocalPreferencesReaderWriter;
 import com.faforever.moderatorclient.config.ApplicationPaths;
+import com.faforever.moderatorclient.replay.ReplayPausePointService;
 import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.update.ApplicationUpdateService;
 import com.faforever.moderatorclient.ui.Controller;
@@ -42,6 +43,10 @@ public class SettingsController implements Controller<Pane> {
     private final MainController mainController;
     private final ApplicationUpdateService applicationUpdateService;
     private final ReplayStorageService replayStorageService;
+    private final ReplayPausePointService replayPausePointService;
+    private final com.faforever.moderatorclient.ui.NewFeatureBadgeService newFeatureBadgeService;
+    @FXML
+    public Label newFeatureBadgesStatusLabel;
 
     public VBox root;
     @FXML
@@ -85,6 +90,26 @@ public class SettingsController implements Controller<Pane> {
     public Label updaterDataFolderInfoLabel;
     @FXML
     public Label updaterDataFolderStatusLabel;
+    @FXML
+    public CheckBox autoPauseReplayAtIncidentCheckBox;
+    @FXML
+    public CheckBox askForPauseTimeWhenUnreadableCheckBox;
+    @FXML
+    public CheckBox autoUpdateReplayPauseModCheckBox;
+    @FXML
+    public CheckBox showReplayEventsInGameCheckBox;
+    @FXML
+    public CheckBox fastForwardToPausePointCheckBox;
+    @FXML
+    public CheckBox focusReportedPlayerInReplayCheckBox;
+    @FXML
+    public TextField replayPauseLeadInSecondsTextField;
+    @FXML
+    public TextField faModsFolderTextField;
+    @FXML
+    public Button installReplayPauseModButton;
+    @FXML
+    public Label replayPauseModStatusLabel;
 
     private String defaultUpdateBackupFolder;
     private PauseTransition updateBackupFolderRefreshDelay;
@@ -168,6 +193,7 @@ public class SettingsController implements Controller<Pane> {
         refreshUpdateBackupFolderInfo();
         refreshUpdaterFolderInfo();
         refreshReplayFolderInfo();
+        initializeReplayPausePoints();
 
         if (browserComboBox.getValue() == null) {
             browserComboBox.setValue(localPreferences.getUi().getBrowserComboBox());
@@ -609,6 +635,114 @@ public class SettingsController implements Controller<Pane> {
                 Platform.runLater(() -> replayFolderStatusLabel.setText("Failed to purge replay files: " + e.getMessage()));
             }
         });
+    }
+
+    private void initializeReplayPausePoints() {
+        LocalPreferences.TabSettings tabSettings = localPreferences.getTabSettings();
+        autoPauseReplayAtIncidentCheckBox.setSelected(tabSettings.isAutoPauseReplayAtIncidentCheckBox());
+        autoPauseReplayAtIncidentCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setAutoPauseReplayAtIncidentCheckBox(newVal));
+        askForPauseTimeWhenUnreadableCheckBox.setSelected(tabSettings.isAskForPauseTimeWhenUnreadableCheckBox());
+        // only meaningful while the incident timecode is used at all
+        askForPauseTimeWhenUnreadableCheckBox.disableProperty().bind(autoPauseReplayAtIncidentCheckBox.selectedProperty().not());
+        askForPauseTimeWhenUnreadableCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setAskForPauseTimeWhenUnreadableCheckBox(newVal));
+        autoUpdateReplayPauseModCheckBox.setSelected(tabSettings.isAutoUpdateReplayPauseModCheckBox());
+        autoUpdateReplayPauseModCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setAutoUpdateReplayPauseModCheckBox(newVal));
+        showReplayEventsInGameCheckBox.setSelected(tabSettings.isShowReplayEventsInGameCheckBox());
+        showReplayEventsInGameCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setShowReplayEventsInGameCheckBox(newVal));
+        fastForwardToPausePointCheckBox.setSelected(tabSettings.isFastForwardToPausePointCheckBox());
+        fastForwardToPausePointCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setFastForwardToPausePointCheckBox(newVal));
+        focusReportedPlayerInReplayCheckBox.setSelected(tabSettings.isFocusReportedPlayerInReplayCheckBox());
+        focusReportedPlayerInReplayCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setFocusReportedPlayerInReplayCheckBox(newVal));
+        replayPauseLeadInSecondsTextField.setText(tabSettings.getReplayPauseLeadInSecondsTextField());
+        replayPauseLeadInSecondsTextField.textProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setReplayPauseLeadInSecondsTextField(newVal));
+        // Shows the folder the FAF client uses; only a different path is stored, so an unchanged field keeps
+        // following the FAF client's vault setting.
+        String detectedModsFolder = replayPausePointService.detectModsDirectory().toString();
+        String storedModsFolder = tabSettings.getFaModsFolderTextField();
+        faModsFolderTextField.setText(storedModsFolder == null || storedModsFolder.isBlank()
+                ? detectedModsFolder : storedModsFolder);
+        faModsFolderTextField.setPromptText(detectedModsFolder);
+        faModsFolderTextField.textProperty().addListener((obs, oldVal, newVal) -> {
+            String trimmed = newVal == null ? "" : newVal.trim();
+            tabSettings.setFaModsFolderTextField(trimmed.equalsIgnoreCase(detectedModsFolder) ? "" : trimmed);
+            refreshReplayPauseModStatus();
+        });
+        refreshReplayPauseModStatus();
+    }
+
+    private void refreshReplayPauseModStatus() {
+        ReplayPausePointService.ModStatus status;
+        try {
+            status = replayPausePointService.describeMod();
+        } catch (RuntimeException e) {
+            log.warn("Could not check the Replay Pause Points mod", e);
+            replayPauseModStatusLabel.setText("Could not check the mod: " + e.getMessage());
+            return;
+        }
+        String text = switch (status.state()) {
+            case NOT_INSTALLED -> "Not installed. Target: " + status.modFolder();
+            case OUTDATED -> String.format(Locale.ROOT, "Installed v%s, bundled v%d available: %s",
+                    status.installedVersion() == null ? "?" : status.installedVersion(),
+                    status.bundledVersion(), status.modFolder());
+            case CURRENT -> String.format(Locale.ROOT, "Installed v%d: %s", status.installedVersion(), status.modFolder());
+            case FOREIGN_FOLDER -> status.modFolder() + " holds a different mod; it is left alone.";
+        };
+        if (status.installed()) {
+            text += status.active()
+                    ? ". Enabled."
+                    : ". Not enabled: click Reinstall Mod with Forged Alliance closed, or enable it in the FAF client.";
+        }
+        replayPauseModStatusLabel.setText(text);
+        installReplayPauseModButton.setText(status.state() == ReplayPausePointService.ModState.NOT_INSTALLED
+                ? "Install Mod" : "Reinstall Mod");
+        installReplayPauseModButton.setDisable(status.state() == ReplayPausePointService.ModState.FOREIGN_FOLDER);
+    }
+
+    public void onInstallReplayPauseMod() {
+        installReplayPauseModButton.setDisable(true);
+        runInBackground(() -> {
+            String result;
+            try {
+                ReplayPausePointService.ModStatus status = replayPausePointService.installMod();
+                result = String.format(Locale.ROOT,
+                        "Installed v%d into %s and enabled it. It applies from the next replay.",
+                        status.installedVersion(), status.modFolder());
+            } catch (IOException | RuntimeException e) {
+                log.error("Failed to install the Replay Pause Points mod", e);
+                result = "Install failed: " + e.getMessage();
+            }
+            String message = result;
+            Platform.runLater(() -> {
+                refreshReplayPauseModStatus();
+                replayPauseModStatusLabel.setText(message);
+            });
+        });
+    }
+
+    public void onResetNewFeatureBadges() {
+        int shown = newFeatureBadgeService.resetBadges();
+        newFeatureBadgesStatusLabel.setText("Reset: " + shown + " badge(s) shown again.");
+    }
+
+    public void onOpenModsFolder() {
+        Path modsFolder = replayPausePointService.resolveModsDirectory();
+        try {
+            if (!Files.isDirectory(modsFolder)) {
+                replayPauseModStatusLabel.setText("Mods folder does not exist: " + modsFolder);
+                return;
+            }
+            openPath(modsFolder.toFile());
+        } catch (IOException | RuntimeException e) {
+            replayPauseModStatusLabel.setText("Failed to open mods folder: " + e.getMessage());
+            log.error("Failed to open mods folder {}", modsFolder, e);
+        }
     }
 
     private static void openPath(File path) throws IOException {

@@ -187,8 +187,7 @@ public class FafModeratorClientApplication extends Application {
                 : "";
 
         String title = ApplicationVersion.CURRENT_VERSION + " | MM Session: " + elapsedTimeStr +
-                " | Reports Loaded: " + moderationReportController.getTotalReportsLoaded() +
-                " | Last Refresh: " + lastUpdateStr +
+                " | Last Report Refresh: " + lastUpdateStr +
                 fetchingDurationStr +
                 " | Requests in Last 60s: " + requestsInLastMinute +
                 cooldownText;

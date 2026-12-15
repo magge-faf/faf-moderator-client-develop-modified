@@ -21,7 +21,9 @@ import com.faforever.moderatorclient.api.domain.ModerationReportService;
 import com.faforever.moderatorclient.api.domain.UserService;
 import com.faforever.moderatorclient.config.ApplicationPaths;
 import com.faforever.moderatorclient.config.TemplateAndReasonConfig;
+import com.faforever.moderatorclient.replay.IncidentTimecodeParser;
 import com.faforever.moderatorclient.replay.ReplayLauncher;
+import com.faforever.moderatorclient.replay.ReplayPausePointService;
 import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.ui.*;
 import com.faforever.moderatorclient.ui.domain.BanInfoFX;
@@ -44,6 +46,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.base.Strings;
 import javafx.application.Platform;
+import javafx.beans.binding.Bindings;
 import javafx.beans.property.LongProperty;
 import javafx.beans.property.SimpleLongProperty;
 import javafx.beans.property.SimpleObjectProperty;
@@ -54,6 +57,7 @@ import javafx.collections.transformation.SortedList;
 import javafx.concurrent.Task;
 import javafx.fxml.FXML;
 import javafx.geometry.Insets;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
@@ -66,6 +70,7 @@ import javafx.scene.canvas.Canvas;
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.image.Image;
 import javafx.embed.swing.SwingFXUtils;
+import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -113,6 +118,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import javafx.scene.paint.Color;
 
@@ -159,13 +165,24 @@ public class ModerationReportController implements Controller<Region> {
     private final UserService userService;
     private final ReplayStorageService replayStorageService;
     private final ReplayLauncher replayLauncher;
+    private final ReplayPausePointService replayPausePointService;
     public Button createReportForumReporterButton;
     public Button createReportForumOffenderButton;
+    public GridPane reportStatsGrid;
+    /** Coalesces list changes: loading adds reports one by one, the stats are counted once per batch. */
+    private final java.util.concurrent.atomic.AtomicBoolean reportStatsUpdatePending = new java.util.concurrent.atomic.AtomicBoolean();
     public TableColumn lastActivity;
     @FXML
     public Button copyModeratorEventsButton;
     @FXML
     public Button copyChatLogButtonOffenderOnly;
+    @FXML
+    public Button copyAllForAiButton;
+    /** Pieces of the "Copy All for AI" text for the selected game; null until that part has loaded. */
+    private String aiChatLog;
+    private String aiModeratorEvents;
+    /** The report the AI-copy parts above were loaded for. */
+    private String aiReportId;
     @FXML
     public Text moderatorStatisticsLastWeekText;
     @FXML
@@ -199,6 +216,7 @@ public class ModerationReportController implements Controller<Region> {
     @FXML
     private ObservableList<ModerationReportFX> itemList;
     private ModerationReportFX currentlySelectedItemNotNull;
+    private volatile ReplayTimeline replayTimeline;
 
     public Button copyReporterIdButton;
     @FXML
@@ -300,6 +318,10 @@ public class ModerationReportController implements Controller<Region> {
     public CheckBox enableManualReplayLookupCheckBox;
     @FXML
     public CheckBox showOpenLogsInNotepadPlusPlusButtonCheckBox;
+    public CheckBox showCopyChatLogButtonCheckBox;
+    public CheckBox showCopyChatOffenderButtonCheckBox;
+    public CheckBox showCopyModeratorEventsButtonCheckBox;
+    public CheckBox showCopyAllForAiButtonCheckBox;
     @FXML
     public CheckBox showReportPlayerRoleLabelsCheckBox;
     @FXML
@@ -336,7 +358,30 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     public void onCopyChatLog() {
-        setSysClipboardText(copyChatLogButton.getId());
+        copyWithFeedback(copyChatLogButton, copyChatLogButton.getId());
+    }
+
+    private static final String COPIED_TEXT = "Copied";
+
+    /** Copies the text and briefly shows "Copied" on the button; nothing happens while the content is not loaded. */
+    private void copyWithFeedback(Button button, String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        setSysClipboardText(text);
+        String label = button.getText();
+        if (COPIED_TEXT.equals(label)) {
+            return; // second click while the feedback still shows; the first click restores the label
+        }
+        button.setText(COPIED_TEXT);
+        PauseTransition pause = new PauseTransition(Duration.millis(1000));
+        // a report switch may relabel the button meanwhile ("Loading ..."): only undo our own label
+        pause.setOnFinished(e -> {
+            if (COPIED_TEXT.equals(button.getText())) {
+                button.setText(label);
+            }
+        });
+        pause.play();
     }
 
     public void onOpenLogsInNotepadPlusPlus() {
@@ -374,11 +419,72 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     public void onCopyChatLogButtonOffenderOnly() {
-        setSysClipboardText(copyChatLogButtonOffenderOnly.getId());
+        copyWithFeedback(copyChatLogButtonOffenderOnly, copyChatLogButtonOffenderOnly.getId());
     }
 
     public void onCopyModeratorEvents() {
-        setSysClipboardText(copyModeratorEventsButton.getId());
+        copyWithFeedback(copyModeratorEventsButton, copyModeratorEventsButton.getId());
+    }
+
+    public void onCopyAllForAi() {
+        ModerationReportFX report = currentlySelectedItemNotNull;
+        if (aiChatLog == null || aiModeratorEvents == null || report == null
+                || !Objects.equals(aiReportId, report.getId())) {
+            return;
+        }
+        // read now, so a prompt edited in Settings after the replay loaded is the one copied
+        copyWithFeedback(copyAllForAiButton, buildAllForAiText(aiChatLog, aiModeratorEvents, gamingModeratorPrompt(report)));
+    }
+
+    /** The AI prompt from templateGamingModeratorTask.txt, with this report's offender and reporter filled in. */
+    private String gamingModeratorPrompt(ModerationReportFX report) {
+        String offenderNames = report.getReportedUsers() == null ? "" : report.getReportedUsers().stream()
+                .map(PlayerFX::getRepresentation)
+                .collect(Collectors.joining(", "));
+        String reporter = report.getReporter() == null ? "" : String.valueOf(report.getReporter().getRepresentation());
+        Path template = ApplicationPaths.resolveConfigurationFile("templateGamingModeratorTask.txt");
+        StringBuilder prompt = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new FileReader(template.toFile()))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                prompt.append(line.replace("%offenderNames%", offenderNames).replace("%reporter%", reporter)).append("\n");
+            }
+        } catch (IOException e) {
+            log.warn("Failed to read gaming moderator task template", e);
+        }
+        return prompt.toString();
+    }
+
+    /** Full chat log, then every moderator event, then the AI prompt last so it reads as the instruction. */
+    static String buildAllForAiText(String chatLog, String moderatorEvents, String prompt) {
+        StringBuilder text = new StringBuilder(chatLog.stripTrailing())
+                .append("\n\nMODERATOR EVENTS\n\n")
+                .append(moderatorEvents.isBlank() ? "(none)" : moderatorEvents.strip());
+        if (prompt != null && !prompt.isBlank()) {
+            text.append("\n\n").append(prompt.strip());
+        }
+        return text.append("\n").toString();
+    }
+
+    private void resetCopyAllForAi() {
+        aiReportId = null;
+        aiChatLog = null;
+        aiModeratorEvents = null;
+        refreshCopyAllForAiState();
+    }
+
+    /** Keeps a loaded log part for "Copy All for AI"; a part of another report first clears the old parts. */
+    private void claimCopyAllForAi(String reportId) {
+        if (!Objects.equals(aiReportId, reportId)) {
+            resetCopyAllForAi();
+            aiReportId = reportId;
+        }
+    }
+
+    private void refreshCopyAllForAiState() {
+        boolean ready = aiChatLog != null && aiModeratorEvents != null;
+        copyAllForAiButton.setDisable(!ready);
+        copyAllForAiButton.setText(ready ? "Copy All for AI" : "All for AI n/a");
     }
 
     public void onCopyReporterIdButton() {
@@ -394,7 +500,125 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     public void onStartReplay() {
-        replayLauncher.downloadAndOpen(startReplayButton.getId());
+        String gameId = startReplayButton.getId();
+        ModerationReportFX report = currentlySelectedItemNotNull;
+        String incidentTimecode = report != null && report.getGame() != null
+                && Objects.equals(report.getGame().getId(), gameId)
+                ? report.getGameIncidentTimecode()
+                : null;
+        if (!offerModInstallOnce()) {
+            return; // cancelled: the replay is not started
+        }
+        if (needsPauseTimePrompt(incidentTimecode)) {
+            Optional<String> chosen = askForPauseTime(incidentTimecode);
+            if (chosen.isEmpty()) {
+                return; // cancelled: the replay is not started
+            }
+            incidentTimecode = chosen.get();
+        }
+        ReplayTimeline timeline = replayTimeline;
+        // several reports can share a game: the offender to watch belongs to the report, not the game
+        boolean timelineMatches = timeline != null && Objects.equals(timeline.gameId(), gameId)
+                && report != null && Objects.equals(timeline.reportId(), report.getId());
+        List<ReplayPausePointService.TimelineEvent> events = timelineMatches ? timeline.events() : List.of();
+        String focusPlayer = timelineMatches ? timeline.offenderReplayName() : null;
+        replayLauncher.downloadAndOpen(gameId, incidentTimecode, events, focusPlayer,
+                timelineMatches ? timeline.reporterReplayName() : null, focusPlayer);
+    }
+
+    /**
+     * The first Start Replay without the Replay Pause Points mod offers to install it; after that answer it is
+     * never asked again, and Settings is where to change it. Returns false when the user cancels the replay.
+     */
+    private boolean offerModInstallOnce() {
+        LocalPreferences.TabSettings settings = localPreferences.getTabSettings();
+        if (settings.isReplayPauseModInstallOffered()) {
+            return true;
+        }
+        ReplayPausePointService.ModStatus status;
+        try {
+            status = replayPausePointService.describeMod();
+        } catch (RuntimeException e) {
+            log.warn("Could not check whether the Replay Pause Points mod is installed", e);
+            return true;
+        }
+        if (status.state() != ReplayPausePointService.ModState.NOT_INSTALLED) {
+            return true;
+        }
+
+        ButtonType install = new ButtonType("Install and Start", ButtonBar.ButtonData.OK_DONE);
+        ButtonType skip = new ButtonType("Start Without", ButtonBar.ButtonData.NO);
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION, "", install, skip, ButtonType.CANCEL);
+        alert.setTitle("Start Replay");
+        alert.setHeaderText("Install the Replay Pause Points mod?");
+        alert.setContentText("""
+                The mod pauses the replay at the report's incident time, fast-forwards to it, watches from the \
+                reported player's view and lists the report's events and chat in-game.
+
+                It is copied into your FA mods folder and enabled in Game.prefs. You are asked only this once: \
+                Settings > Replay Pause Points can install it later and has more information.""");
+        alert.getDialogPane().setMinHeight(Region.USE_PREF_SIZE);
+        if (startReplayButton.getScene() != null) {
+            alert.initOwner(startReplayButton.getScene().getWindow());
+        }
+        applyCurrentTheme(alert.getDialogPane().getScene());
+        Optional<ButtonType> answer = alert.showAndWait();
+        if (answer.isEmpty() || answer.get() == ButtonType.CANCEL) {
+            return false; // not answered: ask again next time
+        }
+        settings.setReplayPauseModInstallOffered(true);
+        if (answer.get() == install) {
+            try {
+                replayPausePointService.installMod();
+            } catch (IOException | RuntimeException e) {
+                log.warn("Could not install the Replay Pause Points mod from Start Replay", e);
+                Alert failed = new Alert(Alert.AlertType.WARNING,
+                        "The mod could not be installed: " + (e.getMessage() == null ? e : e.getMessage())
+                                + "\n\nThe replay starts without it. Settings > Replay Pause Points can try again.");
+                failed.setHeaderText("Replay Pause Points");
+                if (startReplayButton.getScene() != null) {
+                    failed.initOwner(startReplayButton.getScene().getWindow());
+                }
+                applyCurrentTheme(failed.getDialogPane().getScene());
+                failed.showAndWait();
+            }
+        }
+        return true;
+    }
+
+    private boolean needsPauseTimePrompt(String incidentTimecode) {
+        LocalPreferences.TabSettings settings = localPreferences.getTabSettings();
+        return settings.isAutoPauseReplayAtIncidentCheckBox()
+                && settings.isAskForPauseTimeWhenUnreadableCheckBox()
+                && IncidentTimecodeParser.parse(incidentTimecode).isEmpty();
+    }
+
+    /**
+     * Asks when to pause because the report's timecode has no readable time. Returns the time typed, an empty
+     * string for no pause, or empty when cancelled.
+     */
+    private Optional<String> askForPauseTime(String incidentTimecode) {
+        ButtonType pauseThere = new ButtonType("Pause There", ButtonBar.ButtonData.OK_DONE);
+        ButtonType noPause = new ButtonType("No Pause", ButtonBar.ButtonData.OTHER);
+        TextInputDialog dialog = new TextInputDialog();
+        dialog.setTitle("Start Replay");
+        dialog.setHeaderText(incidentTimecode == null || incidentTimecode.isBlank()
+                ? "The report has no incident timecode."
+                : "The incident timecode \"" + incidentTimecode.strip() + "\" has no readable game time.");
+        dialog.setContentText("Pause at (HH:MM:SS, MM:SS or minutes):");
+        dialog.getDialogPane().getButtonTypes().setAll(pauseThere, noPause, ButtonType.CANCEL);
+        if (startReplayButton.getScene() != null) {
+            dialog.initOwner(startReplayButton.getScene().getWindow());
+        }
+        applyCurrentTheme(dialog.getDialogPane().getScene());
+        Node pauseButton = dialog.getDialogPane().lookupButton(pauseThere);
+        // only a time the replay can use enables "Pause There"
+        pauseButton.disableProperty().bind(Bindings.createBooleanBinding(
+                () -> IncidentTimecodeParser.parse(dialog.getEditor().getText()).isEmpty(),
+                dialog.getEditor().textProperty()));
+        dialog.setResultConverter(button -> button == pauseThere ? dialog.getEditor().getText()
+                : button == noPause ? "" : null);
+        return dialog.showAndWait();
     }
 
     private void removeTrailingComma(StringBuilder sb) {
@@ -1088,6 +1312,7 @@ public class ModerationReportController implements Controller<Region> {
         copyChatLogButtonOffenderOnly.setId("");
         copyModeratorEventsButton.setText("Moderator Events n/a");
         copyModeratorEventsButton.setId("");
+        resetCopyAllForAi();
         copyGameIdButton.setText("Game ID n/a");
         copyGameIdButton.setId("");
         startReplayButton.setText("Replay n/a");
@@ -1497,9 +1722,16 @@ public class ModerationReportController implements Controller<Region> {
         reportedPlayersOfCurrentlySelectedReport.setAll(reportedUsers);
         accountPlayersOfCurrentlySelectedReport.setAll(getReportAccountRows(newValue));
         currentlySelectedItemNotNull = newValue;
+        // without auto-load nothing reloads the logs, so the previous report's parts must not stay copyable
+        if (!Objects.equals(aiReportId, newValue.getId())) {
+            resetCopyAllForAi();
+        }
 
         copyReportIdButton.setText("Report ID: " + newValue.getId());
         copyReportIdButton.setId(newValue.getId());
+        // the renamed-player hint belongs to the previous report's replay
+        copyReporterIdButton.setTooltip(null);
+        copyReportedUserIdButton.setTooltip(null);
 
         String reporterRepresentation = newValue.getReporter() == null
                 ? "Reporter n/a"
@@ -1619,6 +1851,7 @@ public class ModerationReportController implements Controller<Region> {
         editReportButton.disableProperty().bind(reportTableView.getSelectionModel().selectedItemProperty().isNull());
         initializeItemMapAndListeners();
         initializeReportTableView();
+        initializeReportStats();
         initializeUserTableView();
         Text messageTextNoSelection = new Text("Please select a report to view details.");
         chatLogTextFlow.getChildren().clear();
@@ -1627,6 +1860,7 @@ public class ModerationReportController implements Controller<Region> {
         addReportToolPreferenceListeners();
         refreshManualReplayLookupVisibility();
         refreshOpenLogsInNotepadPlusPlusVisibility();
+        refreshCopyButtonVisibility();
         refreshReportPlayerRoleButtonText();
 
         if (fetchReportsOnStartupCheckBox.isSelected()) {
@@ -1739,6 +1973,10 @@ public class ModerationReportController implements Controller<Region> {
                 refreshManualReplayLookupVisibility());
         showOpenLogsInNotepadPlusPlusButtonCheckBox.selectedProperty().addListener((obs, oldValue, newValue) ->
                 refreshOpenLogsInNotepadPlusPlusVisibility());
+        for (CheckBox checkBox : List.of(showCopyChatLogButtonCheckBox, showCopyChatOffenderButtonCheckBox,
+                showCopyModeratorEventsButtonCheckBox, showCopyAllForAiButtonCheckBox)) {
+            checkBox.selectedProperty().addListener((obs, oldValue, newValue) -> refreshCopyButtonVisibility());
+        }
         showReportPlayerRoleLabelsCheckBox.selectedProperty().addListener((obs, oldValue, newValue) ->
                 refreshReportPlayerRoleButtonText());
     }
@@ -1755,6 +1993,74 @@ public class ModerationReportController implements Controller<Region> {
             }
         };
         itemMap.addListener(listener);
+    }
+
+    private void initializeReportStats() {
+        if (reportStatsGrid == null) {
+            return;
+        }
+        reportStatsGrid.getColumnConstraints().setAll(new ColumnConstraints(), new ColumnConstraints());
+        reportStatsGrid.getColumnConstraints().get(0).setHgrow(Priority.ALWAYS);
+        reportStatsGrid.getColumnConstraints().get(1).setHalignment(javafx.geometry.HPos.RIGHT);
+        javafx.collections.ListChangeListener<ModerationReportFX> changed = change -> scheduleReportStatsUpdate();
+        itemList.addListener(changed);
+        filteredItemList.addListener(changed);
+        scheduleReportStatsUpdate();
+    }
+
+    private void scheduleReportStatsUpdate() {
+        if (reportStatsUpdatePending.compareAndSet(false, true)) {
+            Platform.runLater(() -> {
+                reportStatsUpdatePending.set(false);
+                updateReportStats();
+            });
+        }
+    }
+
+    private void updateReportStats() {
+        List<ModerationReportFX> loaded = List.copyOf(itemList);
+        List<ModerationReportFX> shown = List.copyOf(filteredItemList);
+        Map<ModerationReportStatus, Long> byStatus = loaded.stream()
+                .filter(report -> report.getReportStatus() != null)
+                .collect(Collectors.groupingBy(ModerationReportFX::getReportStatus, Collectors.counting()));
+        java.time.OffsetDateTime now = java.time.OffsetDateTime.now();
+        long lastDay = loaded.stream().filter(report -> createdAfter(report, now.minusDays(1))).count();
+        long lastWeek = loaded.stream().filter(report -> createdAfter(report, now.minusDays(7))).count();
+
+        reportStatsGrid.getChildren().clear();
+        int row = 0;
+        row = addStatRow(row, "Loaded", loaded.size());
+        row = addStatRow(row, "Shown", shown.size());
+        row = addStatGap(row);
+        for (ModerationReportStatus status : ModerationReportStatus.values()) {
+            row = addStatRow(row, statusLabel(status), byStatus.getOrDefault(status, 0L));
+        }
+        row = addStatGap(row);
+        row = addStatRow(row, "Last 24 h", lastDay);
+        row = addStatRow(row, "Last 7 days", lastWeek);
+        addStatRow(row, "Last 30 days", loaded.stream().filter(report -> createdAfter(report, now.minusDays(30))).count());
+    }
+
+    private static boolean createdAfter(ModerationReportFX report, java.time.OffsetDateTime since) {
+        return report.getCreateTime() != null && report.getCreateTime().isAfter(since);
+    }
+
+    private static String statusLabel(ModerationReportStatus status) {
+        String name = status.name().toLowerCase(Locale.ROOT);
+        return Character.toUpperCase(name.charAt(0)) + name.substring(1);
+    }
+
+    private int addStatRow(int row, String name, long value) {
+        reportStatsGrid.addRow(row, new Label(name + ":"), new Label(String.valueOf(value)));
+        return row + 1;
+    }
+
+    /** An empty row between groups, so related counts read as one block. */
+    private int addStatGap(int row) {
+        Region gap = new Region();
+        gap.setMinHeight(4);
+        reportStatsGrid.add(gap, 0, row);
+        return row + 1;
     }
 
     private void initializeReportTableView() {
@@ -2104,27 +2410,9 @@ public class ModerationReportController implements Controller<Region> {
                                 Please note that new replays may take some time to become accessible when they got immediately reported after a game.
                                 Additionally, legacy replays are hosted on a separate server, which may occasionally experience issues requiring a restart.""");
                     } else {
-                        String offenderNames = report.getReportedUsers().stream()
-                                .map(PlayerFX::getRepresentation)
-                                .collect(Collectors.joining(", "));
-                        String reporter = String.valueOf(report.getReporter().getRepresentation());
-                        String filePathGamingModeratorTask = ApplicationPaths.resolveConfigurationFile("templateGamingModeratorTask.txt").toString();
-                        StringBuilder contentGamingModeratorTask = new StringBuilder();
-                        try (BufferedReader br = new BufferedReader(new FileReader(filePathGamingModeratorTask))) {
-                            String line;
-                            while ((line = br.readLine()) != null) {
-                                line = line.replace("%offenderNames%", offenderNames);
-                                line = line.replace("%reporter%", reporter);
-
-                                contentGamingModeratorTask.append(line).append("\n");
-                            }
-                        } catch (IOException e) {
-                            log.warn("Failed to read gaming moderator task template", e);
-                        }
-
                         try {
                             processAndDisplayReplay(reportId, gameId, header, tempFilePath,
-                                    String.valueOf(contentGamingModeratorTask), game, report);
+                                    gamingModeratorPrompt(report), game, report);
                         } catch (Exception e) {
                             log.error("An error occurred while processing and displaying the replay", e);
                         }
@@ -2146,6 +2434,8 @@ public class ModerationReportController implements Controller<Region> {
         copyChatLogButtonOffenderOnly.setId("");
         copyModeratorEventsButton.setText("Loading Moderator Events");
         copyModeratorEventsButton.setId("");
+        resetCopyAllForAi();
+        copyAllForAiButton.setText("Loading All for AI");
         openLogsInNotepadPlusPlusButton.setDisable(true);
         chatLogTextFlow.getChildren().setAll(new Text("Loading Replay ID " + gameId + "..."));
         moderatorEventTextFlow.getChildren().setAll(new Text("Loading Replay ID " + gameId + "..."));
@@ -2176,7 +2466,8 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     private void showModeratorEvent(String reportId, String gameId, List<ModeratorEvent> moderatorEvents,
-                                    Map<Integer, PlayerInfo> playerInfoMap, String reporterName, String offenderName) {
+                                    Map<Integer, PlayerInfo> playerInfoMap, String reporterName, String offenderName,
+                                    List<ReplayPausePointService.TimelineEvent> chatEvents) {
         LocalPreferences.TabReports settings = localPreferences.getTabReports();
 
         boolean enforceRating = settings.isShowEnforceRatingCheckBox();
@@ -2197,7 +2488,7 @@ public class ModerationReportController implements Controller<Region> {
         }
         final int thresholdToShowSelfDestructionUnitsEvent = thresholdRaw;
 
-        String moderatorEventsLog = moderatorEvents.stream()
+        List<FormattedModeratorEvent> formattedEvents = moderatorEvents.stream()
                 .filter(event -> {
                     String message = event.message();
                     boolean filterOut = false;
@@ -2232,7 +2523,6 @@ public class ModerationReportController implements Controller<Region> {
                 })
                 .map(event -> {
                     long timeMillis = event.time().toMillis();
-                    String formattedChatMessageTime = formatChatMessageTime(timeMillis);
                     String commandSource = Objects.toString(event.playerNameFromCommandSource(), "System");
 
                     String formattedMessage = event.message();
@@ -2272,26 +2562,98 @@ public class ModerationReportController implements Controller<Region> {
                         }
                     }
 
-                    return String.format("%s from %s : %s",
-                            formattedChatMessageTime,
-                            commandSource,
-                            formattedMessage
-                    );
+                    return new FormattedModeratorEvent(timeMillis, commandSource, formattedMessage);
                 })
                 .filter(Objects::nonNull)
+                .toList();
+
+        String moderatorEventsLog = formattedEvents.stream()
+                .map(event -> String.format("%s from %s : %s",
+                        formatChatMessageTime(event.timeMillis()), event.source(), event.message()))
                 .collect(Collectors.joining("\n"));
+        List<ReplayPausePointService.TimelineEvent> timeline = Stream.concat(
+                        formattedEvents.stream()
+                                .filter(event -> event.timeMillis() >= 0)
+                                .map(event -> new ReplayPausePointService.TimelineEvent(
+                                        (int) (event.timeMillis() / 1000), event.source(), event.message(),
+                                        timelineRole(event.source(), reporterName, offenderName))),
+                        chatEvents.stream())
+                .sorted(Comparator.comparingInt(ReplayPausePointService.TimelineEvent::seconds))
+                .toList();
 
         Platform.runLater(() -> {
             if (!isSelectedReportGame(reportId, gameId)) {
                 return;
             }
+            replayTimeline = new ReplayTimeline(reportId, gameId, timeline, reporterName, offenderName);
             copyModeratorEventsButton.setId(moderatorEventsLog);
             copyModeratorEventsButton.setText("Copy Moderator Events");
+            claimCopyAllForAi(reportId);
+            aiModeratorEvents = moderatorEventsLog;
+            refreshCopyAllForAiState();
             refreshOpenLogsInNotepadPlusPlusVisibility();
             moderatorEventTextFlow.getChildren().clear();
             updateModeratorEventToColorTextFlow(moderatorEventTextFlow, moderatorEventsLog,
                     reporterName, offenderName);
         });
+    }
+
+    private record FormattedModeratorEvent(long timeMillis, String source, String message) {
+    }
+
+    /**
+     * The moderator events last shown for a report's game, handed to the replay so they can be listed in-game,
+     * and the reporter's and offender's names as the replay knows them, to show and focus them in-game.
+     */
+    private record ReplayTimeline(String reportId, String gameId, List<ReplayPausePointService.TimelineEvent> events,
+                                  String reporterReplayName, String offenderReplayName) {
+    }
+
+    /** User id to the name the player had in this game, from the replay's army options. */
+    static Map<String, String> replayNamesByOwnerId(Map<Integer, Map<String, Object>> armies) {
+        Map<String, String> names = new HashMap<>();
+        if (armies == null) {
+            return names;
+        }
+        for (Map<String, Object> army : armies.values()) {
+            Object ownerId = army.get("OwnerID");
+            if (ownerId != null && army.get("PlayerName") instanceof String name && !name.isBlank()) {
+                String id = ownerId instanceof Number number ? String.valueOf(number.longValue()) : ownerId.toString().trim();
+                names.put(id, name);
+            }
+        }
+        return names;
+    }
+
+    /** The name {@code player} had in the replay, or {@code currentName} when the replay does not list them. */
+    static String replayNameOf(PlayerFX player, Map<String, String> replayNamesByUserId, String currentName) {
+        if (player == null || player.getId() == null) {
+            return currentName;
+        }
+        return replayNamesByUserId.getOrDefault(player.getId(), currentName);
+    }
+
+    /** Adds the old name to the player's button when they played this game under another name. */
+    private void showReplayNameHint(Button button, String role, PlayerFX player, String currentName, String replayName) {
+        if (player == null || replayName == null || replayName.isBlank() || replayName.equalsIgnoreCase(currentName)) {
+            return;
+        }
+        button.setText(formatPlayerRoleButtonText(role, player.getRepresentation()) + "\nin replay: " + replayName);
+        button.setTooltip(new Tooltip("Renamed since this game: the replay, chat log and events show \""
+                + replayName + "\", now \"" + currentName + "\"."));
+    }
+
+    private static ReplayPausePointService.Role timelineRole(String source, String reporterName, String offenderName) {
+        if (source == null || "System".equals(source)) {
+            return ReplayPausePointService.Role.SYSTEM;
+        }
+        if (offenderName != null && source.equalsIgnoreCase(offenderName)) {
+            return ReplayPausePointService.Role.OFFENDER;
+        }
+        if (reporterName != null && source.equalsIgnoreCase(reporterName)) {
+            return ReplayPausePointService.Role.REPORTER;
+        }
+        return ReplayPausePointService.Role.OTHER;
     }
 
     private String formatChatMessageTime(long timeMillis) {
@@ -2348,6 +2710,7 @@ public class ModerationReportController implements Controller<Region> {
             copyChatLogButtonOffenderOnly.setId("");
             copyModeratorEventsButton.setText("Moderator Events n/a");
             copyModeratorEventsButton.setId("");
+            resetCopyAllForAi();
             chatLogTextFlow.getChildren().clear();
             Text headerText = new Text(header);
             Text messageText = new Text(message);
@@ -2392,16 +2755,35 @@ public class ModerationReportController implements Controller<Region> {
                                 entry -> new PlayerInfo(entry.getKey() + 1, (String) entry.getValue().get("PlayerName"))
                         ));
 
+                // Players may have renamed since the game: the replay only knows the name they played under,
+                // so match them by user id and use that name for everything read from the replay.
+                Map<String, String> replayNamesByUserId = replayNamesByOwnerId(replayDataParser.getArmies());
+                PlayerFX offender = report.getReportedUsers().stream().findFirst().orElse(null);
+                String replayOffenderName = replayNameOf(offender, replayNamesByUserId, reportedUser);
+                String replayReporterName = replayNameOf(report.getReporter(), replayNamesByUserId, reporterName);
+
                 List<ModeratorEvent> moderatorEvents = replayDataParser.getModeratorEvents();
-                showModeratorEvent(reportId, gameId, moderatorEvents, playerInfoMap, reporterName, reportedUser);
+                // chat joins the in-game event list, so the player filter there shows what a player said too
+                List<ReplayPausePointService.TimelineEvent> chatEvents = replayDataParser.getChatMessages().stream()
+                        .filter(message -> !isDuplicateTextMarkerChatMessage(message, moderatorEvents))
+                        .filter(message -> message.getTime() != null && message.getTime().toMillis() >= 0)
+                        .map(message -> new ReplayPausePointService.TimelineEvent(
+                                (int) (message.getTime().toMillis() / 1000), message.getSender(),
+                                "to " + message.getReceiver() + ": " + message.getMessage(),
+                                timelineRole(message.getSender(), replayReporterName, replayOffenderName),
+                                ReplayPausePointService.Kind.CHAT))
+                        .toList();
+                showModeratorEvent(reportId, gameId, moderatorEvents, playerInfoMap, replayReporterName, replayOffenderName,
+                        chatEvents);
 
                 List<PaintingBrushStroke> paintingStrokes = extractPaintingStrokes(replayDataParser);
                 ReplayTimelineData replayTimelineData = extractReplayTimeline(replayDataParser);
                 List<ReplayDetailEntry> replayDetailEntries = extractReplayDetailEntries(replayDataParser);
+                String chatLogWithoutPrompt = chatLogFiltered.toString();
                 chatLogFiltered.append("\n").append(promptAI);
 
                 for (String line : filteredChatLog.split("\n")) {
-                    if (line.contains(reportedUser)) {
+                    if (line.contains(replayOffenderName)) {
                         chatLogFilteredOffenderOnly.append(line).append("\n");
                     }
                 }
@@ -2414,13 +2796,18 @@ public class ModerationReportController implements Controller<Region> {
                     }
                     copyChatLogButton.setId(chatLogFiltered.toString());
                     copyChatLogButton.setText("Copy Chat Log");
+                    claimCopyAllForAi(reportId);
+                    aiChatLog = chatLogWithoutPrompt;
+                    refreshCopyAllForAiState();
                     refreshOpenLogsInNotepadPlusPlusVisibility();
 
                     copyChatLogButtonOffenderOnly.setText("Copy Chat Offender");
                     copyChatLogButtonOffenderOnly.setId(chatLogFilteredOffenderOnly.toString());
 
                     updateChatLogToColorTextFlow(chatLogTextFlow, String.valueOf(chatLogFiltered),
-                            reporterName, reportedUser);
+                            replayReporterName, replayOffenderName);
+                    showReplayNameHint(copyReporterIdButton, "Reporter", report.getReporter(), reporterName, replayReporterName);
+                    showReplayNameHint(copyReportedUserIdButton, "Offender", offender, reportedUser, replayOffenderName);
                 });
 
                 // Preview generation can take minutes; release the chat-log queue while it runs.
@@ -2589,19 +2976,63 @@ public class ModerationReportController implements Controller<Region> {
                     messageColor = Color.WHITE;
                 }
 
-                textFlow.getChildren().addAll(
+                List<Text> lineNodes = List.of(
                         styledText(lineNumPad + " ", Color.DIMGRAY),
                         styledText(m.group(2) + "  ", Color.GRAY),
                         styledText(senderPad + "  ", senderColor),
                         styledText(receiverPad + "  ", Color.DIMGRAY),
-                        styledText(m.group(5), messageColor),
-                        newline()
-                );
+                        styledText(m.group(5), messageColor));
+                linkToReplay(lineNodes, m.group(2).replace("[", "").replace("]", "").strip(), rawSender.strip());
+                textFlow.getChildren().addAll(lineNodes);
+                textFlow.getChildren().add(newline());
             } else {
                 appendHighlightedLine(textFlow, line, offenderName, reporterName);
                 textFlow.getChildren().add(newline());
             }
         }
+    }
+
+    /**
+     * Makes a chat or moderator-event line start the replay at its time, from the view of the player who caused
+     * it: double-click, or right-click for the menu. The pause lands "Pause earlier by (s)" before the line.
+     */
+    private void linkToReplay(List<Text> lineNodes, String time, String player) {
+        if (player == null || player.isBlank() || IncidentTimecodeParser.parse(time).isEmpty()) {
+            return; // "N/A" or a line at 0:00 has no moment to jump to
+        }
+        String label = "Start Replay at " + time + " from " + player + "'s view";
+        for (Text node : lineNodes) {
+            node.setCursor(javafx.scene.Cursor.HAND);
+            node.setOnMouseClicked(event -> {
+                if (event.getButton() == javafx.scene.input.MouseButton.PRIMARY && event.getClickCount() == 2) {
+                    startReplayAt(time, player);
+                }
+            });
+            node.setOnContextMenuRequested(event -> {
+                javafx.scene.control.MenuItem start = new javafx.scene.control.MenuItem(label);
+                start.setOnAction(action -> startReplayAt(time, player));
+                new javafx.scene.control.ContextMenu(start).show(node, event.getScreenX(), event.getScreenY());
+                event.consume();
+            });
+        }
+    }
+
+    /** Starts the shown replay paused shortly before {@code time}, watching from {@code player}'s army. */
+    private void startReplayAt(String time, String player) {
+        ReplayTimeline timeline = replayTimeline;
+        String gameId = timeline != null ? timeline.gameId() : startReplayButton.getId();
+        if (gameId == null || gameId.isBlank()) {
+            return;
+        }
+        if (!offerModInstallOnce()) {
+            return; // cancelled: the replay is not started
+        }
+        boolean timelineMatches = timeline != null && Objects.equals(timeline.gameId(), gameId);
+        replayLauncher.downloadAndOpen(gameId, time,
+                timelineMatches ? timeline.events() : List.of(), player,
+                timelineMatches ? timeline.reporterReplayName() : null,
+                timelineMatches ? timeline.offenderReplayName() : null,
+                true);
     }
 
     private void appendHighlightedLine(TextFlow textFlow, String line, String offenderName, String reporterName) {
@@ -2722,13 +3153,14 @@ public class ModerationReportController implements Controller<Region> {
                     nameColor = Color.LIGHTYELLOW;
                 }
 
-                textFlow.getChildren().addAll(
+                List<Text> lineNodes = List.of(
                         styledText(rowNumberPad + " ", Color.DIMGRAY),
                         styledText(timestamp + "  ", Color.GRAY),
                         styledText(paddedName + "  ", nameColor),
-                        styledText(eventMessage, Color.WHITE),
-                        newline()
-                );
+                        styledText(eventMessage, Color.WHITE));
+                linkToReplay(lineNodes, matcher.group(1).strip(), name);
+                textFlow.getChildren().addAll(lineNodes);
+                textFlow.getChildren().add(newline());
             } else {
                 textFlow.getChildren().add(styledText(rowNumberPad + " ", Color.DIMGRAY));
                 appendHighlightedLine(textFlow, event, offenderName, reporterName);
@@ -4427,6 +4859,19 @@ public class ModerationReportController implements Controller<Region> {
         getModeratorEventsForReplayIdTextField.setManaged(visible);
         getModeratorEventsReplayIdButton.setVisible(visible);
         getModeratorEventsReplayIdButton.setManaged(visible);
+    }
+
+    private void refreshCopyButtonVisibility() {
+        LocalPreferences.TabReports tabReports = localPreferences.getTabReports();
+        showNode(copyChatLogButton, tabReports.isShowCopyChatLogButtonCheckBox());
+        showNode(copyChatLogButtonOffenderOnly, tabReports.isShowCopyChatOffenderButtonCheckBox());
+        showNode(copyModeratorEventsButton, tabReports.isShowCopyModeratorEventsButtonCheckBox());
+        showNode(copyAllForAiButton, tabReports.isShowCopyAllForAiButtonCheckBox());
+    }
+
+    private static void showNode(javafx.scene.Node node, boolean visible) {
+        node.setVisible(visible);
+        node.setManaged(visible);
     }
 
     private void refreshOpenLogsInNotepadPlusPlusVisibility() {

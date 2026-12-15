@@ -33,4 +33,16 @@ class ModerationReportControllerChatLogTest {
         assertEquals("2h ago", ModerationReportController.formatGameAge(now.minusHours(2), now));
         assertEquals("3d ago", ModerationReportController.formatGameAge(now.minusDays(3), now));
     }
+
+    @Test
+    void allForAiPutsChatThenEventsThenPromptLast() {
+        assertEquals("CHAT\n\nMODERATOR EVENTS\n\nEVENTS\n\nPROMPT\n",
+                ModerationReportController.buildAllForAiText("CHAT\n\n", "EVENTS\n", "\nPROMPT"));
+    }
+
+    @Test
+    void allForAiMarksMissingEventsAndSkipsEmptyPrompt() {
+        assertEquals("CHAT\n\nMODERATOR EVENTS\n\n(none)\n",
+                ModerationReportController.buildAllForAiText("CHAT", "", " "));
+    }
 }

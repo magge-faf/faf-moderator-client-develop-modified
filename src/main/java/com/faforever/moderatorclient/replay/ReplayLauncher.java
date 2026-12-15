@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -35,6 +36,7 @@ public class ReplayLauncher {
     private static final long HANDOFF_TIMEOUT_SECONDS = 10;
 
     private final ReplayStorageService replayStorageService;
+    private final ReplayPausePointService replayPausePointService;
     private final HttpClient httpClient = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.ALWAYS)
             .connectTimeout(CONNECT_TIMEOUT)
@@ -49,11 +51,41 @@ public class ReplayLauncher {
      * @return true when the replay was downloaded and handed to the OS
      */
     public boolean downloadAndOpen(String replayId) {
+        return downloadAndOpen(replayId, null);
+    }
+
+    /**
+     * Like {@link #downloadAndOpen(String)}, and pauses the replay at the incident timecode when the
+     * Replay Pause Points mod is active. Without a usable timecode any earlier pause point is cleared.
+     */
+    public boolean downloadAndOpen(String replayId, String incidentTimecode) {
+        return downloadAndOpen(replayId, incidentTimecode, List.of(), null, null, null);
+    }
+
+    /**
+     * Also hands the report's moderator events to the replay, where they are listed and clickable, and the
+     * player to focus, and the reporter and reported player shown in-game, by the names they had in that game.
+     */
+    public boolean downloadAndOpen(String replayId, String incidentTimecode,
+                                   List<ReplayPausePointService.TimelineEvent> events, String focusPlayer,
+                                   String reporterName, String offenderName) {
+        return downloadAndOpen(replayId, incidentTimecode, events, focusPlayer, reporterName, offenderName, false);
+    }
+
+    /**
+     * @param chosenByUser the moderator picked the moment and player themselves, so the pause and focus apply
+     *                     even when the automatic settings for them are off
+     */
+    public boolean downloadAndOpen(String replayId, String incidentTimecode,
+                                   List<ReplayPausePointService.TimelineEvent> events, String focusPlayer,
+                                   String reporterName, String offenderName, boolean chosenByUser) {
         int numericReplayId = parseReplayId(replayId);
         if (numericReplayId <= 0) {
             log.warn("Cannot start replay: invalid replay id '{}'", replayId);
             return false;
         }
+        replayPausePointService.prepareCue(replayId, incidentTimecode, events, focusPlayer, reporterName, offenderName,
+                chosenByUser);
         String replayUrl = String.format(replayDownLoadFormat, replayId);
         Path stagingFilePath = null;
         try {

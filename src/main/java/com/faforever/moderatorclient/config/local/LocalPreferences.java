@@ -557,6 +557,11 @@ public class LocalPreferences {
         List<String> mainTabOrder = new ArrayList<>();
         List<String> hiddenMainTabs = new ArrayList<>();
         boolean hideTabsWithoutPermission = true;
+        /** Release versions this install has run, oldest first; dev runs are not recorded. */
+        List<String> releaseVersionsRun = new ArrayList<>();
+        /** Feature id to the number of recorded release versions when its "New" badge was first shown. */
+        Map<String, Integer> newFeatureFirstSeen = new HashMap<>();
+        List<String> dismissedNewFeatures = new ArrayList<>();
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -655,6 +660,19 @@ public class LocalPreferences {
         boolean automaticConfigurationBackupsOnExitCheckBox = true;
         boolean autoPurgeTempReplaysOlderThanOneDayCheckBox = false;
 
+        // Replay pause points
+        boolean autoPauseReplayAtIncidentCheckBox = true;
+        boolean askForPauseTimeWhenUnreadableCheckBox = true;
+        boolean autoUpdateReplayPauseModCheckBox = true;
+        /** Start Replay offered to install the mod once; it is not offered again. */
+        boolean replayPauseModInstallOffered = false;
+        boolean showReplayEventsInGameCheckBox = true;
+        boolean fastForwardToPausePointCheckBox = true;
+        boolean focusReportedPlayerInReplayCheckBox = true;
+        String replayPauseLeadInSecondsTextField = "0";
+        /** Empty: use the FAF client's vault folder. */
+        String faModsFolderTextField = "";
+
         // TitledPanes
 
     }
@@ -687,6 +705,10 @@ public class LocalPreferences {
         boolean fetchReportsOnStartupCheckBox = true;
         boolean enableManualReplayLookupCheckBox = false;
         boolean showOpenLogsInNotepadPlusPlusButtonCheckBox = false;
+        boolean showCopyChatLogButtonCheckBox = true;
+        boolean showCopyChatOffenderButtonCheckBox = true;
+        boolean showCopyModeratorEventsButtonCheckBox = true;
+        boolean showCopyAllForAiButtonCheckBox = true;
         boolean showReportPlayerRoleLabelsCheckBox = true;
         boolean autoSearchReportedAccountInUserManagementCheckBox = false;
 

@@ -92,6 +92,10 @@ public class ApplicationUpdateService {
         return compareVersions(latestVersion, ApplicationVersion.CURRENT_VERSION) > 0;
     }
 
+    public boolean isInstalledVersion(String version) {
+        return version != null && compareVersions(version, ApplicationVersion.CURRENT_VERSION) == 0;
+    }
+
     public boolean shouldShowUpdate(GithubRelease release, LocalPreferences.VersionReminder reminder) {
         if (release == null || !isNewerVersion(release.tagName())) {
             return false;

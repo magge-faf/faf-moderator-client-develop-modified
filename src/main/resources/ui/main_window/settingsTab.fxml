@@ -57,7 +57,8 @@
                     </FlowPane>
                 </VBox>
 
-                <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="1">
+                <VBox spacing="12" GridPane.columnIndex="0" GridPane.rowIndex="1">
+                <VBox spacing="10" styleClass="settings-section">
                     <Label styleClass="settings-section-title" text="Replay Folder"/>
                     <Label fx:id="replayFolderInfoLabel" styleClass="settings-help" wrapText="true"/>
                     <Label styleClass="settings-help" wrapText="true"
@@ -69,6 +70,52 @@
                         <Button mnemonicParsing="false" onAction="#onPurgeOldReplayFiles" text="Purge Replays"/>
                     </HBox>
                     <Label fx:id="replayFolderStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
+                </VBox>
+
+                <VBox spacing="10" styleClass="settings-section">
+                    <Label fx:id="replayPausePointsTitleLabel" styleClass="settings-section-title" text="Replay Pause Points"/>
+                    <Label styleClass="settings-help" wrapText="true"
+                           text="Start Replay in Reports passes the report's incident timecode to the game mod 'Replay Pause Points', which pauses the replay there. Install Mod copies it into the FA mods folder and enables it in Game.prefs (Forged Alliance must be closed). Start Replay re-enables it if it was switched off. Disable 'Pause replays at time' if you use it, to avoid two panels."/>
+                    <CheckBox fx:id="autoPauseReplayAtIncidentCheckBox" mnemonicParsing="false"
+                              text="Pause replays at the report's incident timecode"/>
+                    <CheckBox fx:id="askForPauseTimeWhenUnreadableCheckBox" mnemonicParsing="false"
+                              text="Ask when to pause if the timecode has no readable time (e.g. &quot;whole game&quot;); off: start without a pause"/>
+                    <CheckBox fx:id="showReplayEventsInGameCheckBox" mnemonicParsing="false"
+                              text="List the report's moderator events and chat in the replay (filter by player and type; click one to pause before it)"/>
+                    <CheckBox fx:id="focusReportedPlayerInReplayCheckBox" mnemonicParsing="false"
+                              text="Watch from the reported player's view (matched by user id, so renamed players work)"/>
+                    <CheckBox fx:id="fastForwardToPausePointCheckBox" mnemonicParsing="false"
+                              text="Fast-forward at the fastest speed this PC really gains from, until shortly before the pause"/>
+                    <GridPane hgap="10" vgap="8">
+                        <columnConstraints>
+                            <ColumnConstraints minWidth="125"/>
+                            <ColumnConstraints hgrow="ALWAYS"/>
+                        </columnConstraints>
+                        <Label styleClass="settings-field-label" text="Pause earlier by (s)" GridPane.columnIndex="0" GridPane.rowIndex="0"/>
+                        <TextField fx:id="replayPauseLeadInSecondsTextField" maxWidth="80" prefWidth="80"
+                                   GridPane.columnIndex="1" GridPane.rowIndex="0"/>
+                        <Label styleClass="settings-field-label" text="FA Mods Folder" GridPane.columnIndex="0" GridPane.rowIndex="1"/>
+                        <TextField fx:id="faModsFolderTextField" GridPane.columnIndex="1" GridPane.rowIndex="1"/>
+                    </GridPane>
+                    <CheckBox fx:id="autoUpdateReplayPauseModCheckBox" mnemonicParsing="false"
+                              text="Update an installed older copy of the mod when Mordor starts (Forged Alliance must be closed)"/>
+                    <HBox spacing="8" styleClass="settings-action-row">
+                        <Button fx:id="installReplayPauseModButton" mnemonicParsing="false"
+                                onAction="#onInstallReplayPauseMod" text="Install Mod"/>
+                        <Button mnemonicParsing="false" onAction="#onOpenModsFolder" text="Open Mods Folder"/>
+                    </HBox>
+                    <Label fx:id="replayPauseModStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
+                </VBox>
+
+                <VBox spacing="10" styleClass="settings-section">
+                    <Label styleClass="settings-section-title" text="Debug"/>
+                    <Label styleClass="settings-help" wrapText="true"
+                           text="Shows every 'New' badge again, as on first start, including ones you clicked away."/>
+                    <HBox spacing="8" styleClass="settings-action-row">
+                        <Button mnemonicParsing="false" onAction="#onResetNewFeatureBadges" text="Reset New Badges"/>
+                    </HBox>
+                    <Label fx:id="newFeatureBadgesStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
+                </VBox>
                 </VBox>
 
                 <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="1" GridPane.rowIndex="1">

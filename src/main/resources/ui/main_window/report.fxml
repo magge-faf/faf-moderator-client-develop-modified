@@ -10,7 +10,9 @@
 <?import javafx.scene.control.TextField?>
 <?import javafx.scene.control.TextFormatter?>
 <?import javafx.scene.control.TextArea?>
+<?import javafx.scene.control.Tooltip?>
 <?import javafx.scene.control.ListView?>
+<?import javafx.scene.layout.GridPane?>
 <?import javafx.scene.layout.HBox?>
 <?import javafx.scene.layout.VBox?>
 <?import javafx.scene.control.CheckBox?>
@@ -51,6 +53,9 @@
                 <Button fx:id="openLogsInNotepadPlusPlusButton" text="Open Logs in N++"
                         onAction="#onOpenLogsInNotepadPlusPlus" minWidth="150"/>
                 <Button fx:id="copyModeratorEventsButton" text="Moderator Events" onAction="#onCopyModeratorEvents" minWidth="150"/>
+                <Button fx:id="copyAllForAiButton" text="All for AI" onAction="#onCopyAllForAi" minWidth="150" disable="true">
+                    <tooltip><Tooltip text="Full chat log, all moderator events and the AI prompt (Settings) in one copy"/></tooltip>
+                </Button>
 
                 <Separator minHeight="5"/>
 
@@ -73,6 +78,10 @@
                         text="Search Forum Reporter"/>
                 <Button fx:id="createReportForumOffenderButton" mnemonicParsing="false" minWidth="150" onAction="#onCreateReportForumOffenderButton"
                         text="Search Forum Offender"/>
+
+                <Separator minHeight="5"/>
+                <Label text="Stats (loaded)" style="-fx-font-weight: bold;"/>
+                <GridPane fx:id="reportStatsGrid" hgap="10" vgap="2" minWidth="150" maxWidth="150"/>
             </VBox>
         </ScrollPane>
         <TableView fx:id="reportTableView" maxHeight="Infinity" maxWidth="Infinity" HBox.hgrow="ALWAYS"/>
@@ -278,6 +287,13 @@
                 <CheckBox fx:id="showOpenLogsInNotepadPlusPlusButtonCheckBox" mnemonicParsing="false"
                           text="Show button to open Chat Log and Moderator Events in Notepad++"/>
                 <Label text="Notepad++ is required for the logs open button." wrapText="true"/>
+                <Label fx:id="showCopyButtonsTitleLabel" text="Show copy buttons:"/>
+                <HBox spacing="5">
+                    <CheckBox fx:id="showCopyChatLogButtonCheckBox" mnemonicParsing="false" text="Chat Log"/>
+                    <CheckBox fx:id="showCopyChatOffenderButtonCheckBox" mnemonicParsing="false" text="Chat Offender"/>
+                    <CheckBox fx:id="showCopyModeratorEventsButtonCheckBox" mnemonicParsing="false" text="Moderator Events"/>
+                    <CheckBox fx:id="showCopyAllForAiButtonCheckBox" mnemonicParsing="false" text="All for AI"/>
+                </HBox>
                 <CheckBox fx:id="showReportPlayerRoleLabelsCheckBox" mnemonicParsing="false"
                           text="Show Reporter and Offender prefix in report buttons"/>
                 <Separator minHeight="5"/>
