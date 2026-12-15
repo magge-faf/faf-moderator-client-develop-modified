@@ -59,21 +59,33 @@ public class ReplayLauncher {
      * Replay Pause Points mod is active. Without a usable timecode any earlier pause point is cleared.
      */
     public boolean downloadAndOpen(String replayId, String incidentTimecode) {
-        return downloadAndOpen(replayId, incidentTimecode, List.of(), null);
+        return downloadAndOpen(replayId, incidentTimecode, List.of(), null, null, null);
     }
 
     /**
      * Also hands the report's moderator events to the replay, where they are listed and clickable, and the
-     * player to focus, by the name they had in that game.
+     * player to focus, and the reporter and reported player shown in-game, by the names they had in that game.
      */
     public boolean downloadAndOpen(String replayId, String incidentTimecode,
-                                   List<ReplayPausePointService.TimelineEvent> events, String focusPlayer) {
+                                   List<ReplayPausePointService.TimelineEvent> events, String focusPlayer,
+                                   String reporterName, String offenderName) {
+        return downloadAndOpen(replayId, incidentTimecode, events, focusPlayer, reporterName, offenderName, false);
+    }
+
+    /**
+     * @param chosenByUser the moderator picked the moment and player themselves, so the pause and focus apply
+     *                     even when the automatic settings for them are off
+     */
+    public boolean downloadAndOpen(String replayId, String incidentTimecode,
+                                   List<ReplayPausePointService.TimelineEvent> events, String focusPlayer,
+                                   String reporterName, String offenderName, boolean chosenByUser) {
         int numericReplayId = parseReplayId(replayId);
         if (numericReplayId <= 0) {
             log.warn("Cannot start replay: invalid replay id '{}'", replayId);
             return false;
         }
-        replayPausePointService.prepareCue(replayId, incidentTimecode, events, focusPlayer);
+        replayPausePointService.prepareCue(replayId, incidentTimecode, events, focusPlayer, reporterName, offenderName,
+                chosenByUser);
         String replayUrl = String.format(replayDownLoadFormat, replayId);
         Path stagingFilePath = null;
         try {

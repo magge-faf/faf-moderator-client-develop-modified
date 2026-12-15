@@ -9,6 +9,8 @@
 --   ReplayPausePoints = {
 --       replayId = "28248297",
 --       focusPlayer = "Name",   -- watch from this player's army (the name they had in that game)
+--       reporter = "Name",      -- shown in the panel (names as in that game)
+--       offender = "Name",
 --       fastForward = true,    -- run at max speed until shortly before a pause point
 --       eventLeadIn = 5,        -- seconds to pause before a clicked event
 --       points = { { at = 1080, label = "18:00" } },
@@ -52,6 +54,10 @@ local LIST_REFRESH_SECONDS = 0.25
 
 local PANEL_WIDTH = 170
 local PANEL_HEIGHT = 40
+local PARTY_LINE_HEIGHT = 13
+local MAX_PARTY_NAME_CHARS = 20
+local COLOR_REPORTER = 'ff6bb8ff'
+local COLOR_OFFENDER = 'ffff6b6b'
 local LIST_WIDTH = 470
 local LIST_ROWS = 12
 local ROW_HEIGHT = 15
@@ -99,6 +105,7 @@ local dialog = nil
 local watching = false
 local pendingFastForward = false
 local pendingFocus = nil     -- player name to watch from, applied on the first beat
+local parties = {}           -- { reporter = name, offender = name } from the cue
 local ff = nil              -- fast-forward state while running, see StartFastForward
 local listTop = nil          -- nil: follow the replay, else the first event index shown
 local listCollapsed = false
@@ -478,6 +485,8 @@ end
 
 --#endregion
 
+local ShowParties -- defined with the panel below
+
 local function LoadCue()
     if not DiskGetFileInfo(CUE_FILE) then
         return
@@ -500,6 +509,13 @@ local function LoadCue()
     if type(cue.focusPlayer) == 'string' and cue.focusPlayer ~= '' then
         pendingFocus = cue.focusPlayer
     end
+    if type(cue.reporter) == 'string' and cue.reporter ~= '' then
+        parties.reporter = cue.reporter
+    end
+    if type(cue.offender) == 'string' and cue.offender ~= '' then
+        parties.offender = cue.offender
+    end
+    ShowParties()
     if type(cue.eventLeadIn) == 'number' and cue.eventLeadIn >= 0 then
         settings.eventLeadIn = cue.eventLeadIn
     end
@@ -642,6 +658,27 @@ end
 
 --#endregion
 
+-- Reporter and reported player under the pause time; the panel grows by one line per known name.
+function ShowParties()
+    if not controls.bg then
+        return
+    end
+    local lines = 0
+    local function Line(control, prefix, name)
+        if name then
+            control:SetText(prefix .. Truncate(name, MAX_PARTY_NAME_CHARS))
+            control:Show()
+            lines = lines + 1
+        else
+            control:SetText('')
+            control:Hide()
+        end
+    end
+    Line(controls.offender, 'Offender: ', parties.offender)
+    Line(controls.reporter, 'Reporter: ', parties.reporter)
+    LayoutHelpers.SetHeight(controls.bg, PANEL_HEIGHT + lines * PARTY_LINE_HEIGHT)
+end
+
 local function CreatePanel()
     local frame = GetFrame(0)
 
@@ -660,6 +697,22 @@ local function CreatePanel()
     controls.label:DisableHitTest()
     LayoutHelpers.AtHorizontalCenterIn(controls.label, controls.bg)
     LayoutHelpers.Below(controls.label, controls.time, 1)
+
+    controls.offender = UIUtil.CreateText(controls.bg, '', 11, UIUtil.bodyFont, true)
+    controls.offender:DisableHitTest()
+    controls.offender:SetColor(COLOR_OFFENDER)
+    LayoutHelpers.AtHorizontalCenterIn(controls.offender, controls.bg)
+    controls.offender.Top:Set(function() return controls.label.Bottom() + 1 end)
+
+    controls.reporter = UIUtil.CreateText(controls.bg, '', 11, UIUtil.bodyFont, true)
+    controls.reporter:DisableHitTest()
+    controls.reporter:SetColor(COLOR_REPORTER)
+    LayoutHelpers.AtHorizontalCenterIn(controls.reporter, controls.bg)
+    -- directly under the offender line, or in its place when there is no offender name
+    controls.reporter.Top:Set(function()
+        return (parties.offender and controls.offender or controls.label).Bottom() + 1
+    end)
+    ShowParties()
 
     controls.bg.HandleEvent = function(self, event)
         if event.Type == 'MouseEnter' then

@@ -34,7 +34,15 @@ public final class IncidentTimecodeParser {
     private record Candidate(int start, Timecode timecode) {
     }
 
+    /**
+     * The game time in {@code text}, or empty when there is none. "0:00" counts as none: reporters type it as a
+     * placeholder, and a pause at the very start would show nothing.
+     */
     public static Optional<Timecode> parse(String text) {
+        return parseAny(text).filter(timecode -> timecode.seconds() > 0);
+    }
+
+    private static Optional<Timecode> parseAny(String text) {
         if (text == null || text.isBlank()) {
             return Optional.empty();
         }

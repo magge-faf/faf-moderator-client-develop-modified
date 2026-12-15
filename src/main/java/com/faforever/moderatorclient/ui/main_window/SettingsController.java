@@ -93,6 +93,10 @@ public class SettingsController implements Controller<Pane> {
     @FXML
     public CheckBox autoPauseReplayAtIncidentCheckBox;
     @FXML
+    public CheckBox askForPauseTimeWhenUnreadableCheckBox;
+    @FXML
+    public CheckBox autoUpdateReplayPauseModCheckBox;
+    @FXML
     public CheckBox showReplayEventsInGameCheckBox;
     @FXML
     public CheckBox fastForwardToPausePointCheckBox;
@@ -638,6 +642,14 @@ public class SettingsController implements Controller<Pane> {
         autoPauseReplayAtIncidentCheckBox.setSelected(tabSettings.isAutoPauseReplayAtIncidentCheckBox());
         autoPauseReplayAtIncidentCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
                 tabSettings.setAutoPauseReplayAtIncidentCheckBox(newVal));
+        askForPauseTimeWhenUnreadableCheckBox.setSelected(tabSettings.isAskForPauseTimeWhenUnreadableCheckBox());
+        // only meaningful while the incident timecode is used at all
+        askForPauseTimeWhenUnreadableCheckBox.disableProperty().bind(autoPauseReplayAtIncidentCheckBox.selectedProperty().not());
+        askForPauseTimeWhenUnreadableCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setAskForPauseTimeWhenUnreadableCheckBox(newVal));
+        autoUpdateReplayPauseModCheckBox.setSelected(tabSettings.isAutoUpdateReplayPauseModCheckBox());
+        autoUpdateReplayPauseModCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
+                tabSettings.setAutoUpdateReplayPauseModCheckBox(newVal));
         showReplayEventsInGameCheckBox.setSelected(tabSettings.isShowReplayEventsInGameCheckBox());
         showReplayEventsInGameCheckBox.selectedProperty().addListener((obs, oldVal, newVal) ->
                 tabSettings.setShowReplayEventsInGameCheckBox(newVal));

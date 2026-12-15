@@ -32,6 +32,14 @@ class IncidentTimecodeParserTest {
             "17 26|1046",
             " 17-26 |1046",
             "1 17 26|4646",
+            // as typed in real reports
+            "min 8|480",
+            "min 30|1800",
+            "25:00 onward|1500",
+            "00:10:00|600",
+            "somewhere mid-end (30+)|1800",
+            "5+|300",
+            "1|60",
     })
     void readsTheEarliestGameTime(String text, int expectedSeconds) {
         assertEquals(expectedSeconds, IncidentTimecodeParser.parse(text).orElseThrow().seconds(), text);
@@ -49,6 +57,11 @@ class IncidentTimecodeParserTest {
             "2v2",
             "17 75",
             "he lost 17 of 26 units",
+            "Whole game",
+            "Start and end of game.",
+            "in chat",
+            "0:00",
+            "00:00",
     })
     void returnsEmptyWithoutAReadableGameTime(String text) {
         assertTrue(IncidentTimecodeParser.parse(text).isEmpty(), String.valueOf(text));

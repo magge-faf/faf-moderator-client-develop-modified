@@ -662,6 +662,10 @@ public class LocalPreferences {
 
         // Replay pause points
         boolean autoPauseReplayAtIncidentCheckBox = true;
+        boolean askForPauseTimeWhenUnreadableCheckBox = true;
+        boolean autoUpdateReplayPauseModCheckBox = true;
+        /** Start Replay offered to install the mod once; it is not offered again. */
+        boolean replayPauseModInstallOffered = false;
         boolean showReplayEventsInGameCheckBox = true;
         boolean fastForwardToPausePointCheckBox = true;
         boolean focusReportedPlayerInReplayCheckBox = true;

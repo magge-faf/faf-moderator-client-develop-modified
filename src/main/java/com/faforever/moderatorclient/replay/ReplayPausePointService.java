@@ -113,16 +113,31 @@ public class ReplayPausePointService {
      * stop the replay from starting.
      */
     public void prepareCue(String replayId, String incidentTimecode) {
-        prepareCue(replayId, incidentTimecode, List.of(), null);
+        prepareCue(replayId, incidentTimecode, List.of(), null, null, null);
     }
 
-    public void prepareCue(String replayId, String incidentTimecode, List<TimelineEvent> events, String focusPlayer) {
+    /**
+     * @param reporterName the reporter as the replay names them, shown in-game; null when unknown
+     * @param offenderName the reported player as the replay names them, shown in-game; null when unknown
+     */
+    public void prepareCue(String replayId, String incidentTimecode, List<TimelineEvent> events, String focusPlayer,
+                           String reporterName, String offenderName) {
+        prepareCue(replayId, incidentTimecode, events, focusPlayer, reporterName, offenderName, false);
+    }
+
+    /**
+     * @param chosenByUser the moderator picked this moment and player themselves (an event or chat line), so it
+     *                     pauses and focuses even when the automatic pause or focus settings are off
+     */
+    public void prepareCue(String replayId, String incidentTimecode, List<TimelineEvent> events, String focusPlayer,
+                           String reporterName, String offenderName, boolean chosenByUser) {
         Path cueFile = resolveCueFile();
         LocalPreferences.TabSettings settings = localPreferences.getTabSettings();
         try {
             int leadIn = leadInSeconds();
             PausePoint pausePoint = null;
-            if (settings.isAutoPauseReplayAtIncidentCheckBox() && incidentTimecode != null && !incidentTimecode.isBlank()) {
+            boolean pauseAllowed = chosenByUser || settings.isAutoPauseReplayAtIncidentCheckBox();
+            if (pauseAllowed && incidentTimecode != null && !incidentTimecode.isBlank()) {
                 Optional<IncidentTimecodeParser.Timecode> timecode = IncidentTimecodeParser.parse(incidentTimecode);
                 if (timecode.isPresent()) {
                     pausePoint = new PausePoint(Math.max(0, timecode.get().seconds() - leadIn), timecode.get().matchedText());
@@ -137,19 +152,23 @@ public class ReplayPausePointService {
                     .limit(MAX_EVENTS)
                     .toList()
                     : List.of();
-            String focus = settings.isFocusReportedPlayerInReplayCheckBox() && focusPlayer != null && !focusPlayer.isBlank()
+            boolean focusAllowed = chosenByUser || settings.isFocusReportedPlayerInReplayCheckBox();
+            String focus = focusAllowed && focusPlayer != null && !focusPlayer.isBlank()
                     ? focusPlayer
                     : null;
-            if (pausePoint == null && listed.isEmpty() && focus == null) {
+            String reporter = blankToNull(reporterName);
+            String offender = blankToNull(offenderName);
+            if (pausePoint == null && listed.isEmpty() && focus == null && reporter == null && offender == null) {
                 Files.deleteIfExists(cueFile);
                 return;
             }
             boolean fastForward = settings.isFastForwardToPausePointCheckBox();
             int eventLeadIn = Math.max(leadIn, MIN_EVENT_LEAD_IN_SECONDS);
-            writeAtomically(cueFile, renderCue(replayId, pausePoint, fastForward, eventLeadIn, listed, focus));
+            writeAtomically(cueFile, renderCue(replayId, pausePoint, fastForward, eventLeadIn, listed, focus, reporter, offender));
             log.info("Replay {}: cue written, pause point {}, {} event(s), fast-forward {}, focus {}", replayId,
                     pausePoint == null ? "none" : pausePoint.seconds() + " s (timecode '" + pausePoint.label() + "', lead-in " + leadIn + " s)",
-                    listed.size(), fastForward ? "on" : "off", focus == null ? "none" : "reported player");
+                    listed.size(), fastForward ? "on" : "off",
+                    focus == null ? "none" : chosenByUser ? "chosen player" : "reported player");
             ensureModActiveBeforeLaunch(replayId);
         } catch (IOException | RuntimeException e) {
             log.warn("Replay {}: could not write pause point file {}", replayId, cueFile, e);
@@ -320,13 +339,17 @@ public class ReplayPausePointService {
     }
 
     /**
-     * Startup check: replaces an installed, enabled copy that is older than the bundled mod. A mod that is
-     * not installed or switched off is left as the user set it. Never throws.
+     * Startup check, when the setting allows it: replaces an installed copy that is older than the bundled mod.
+     * A mod that is not installed stays uninstalled, and whether it is enabled is left as the user set it.
+     * Never throws.
      */
     public void updateModIfOutdated() {
+        if (!localPreferences.getTabSettings().isAutoUpdateReplayPauseModCheckBox()) {
+            return;
+        }
         try {
             ModStatus status = describeMod();
-            if (status.state() != ModState.OUTDATED || !status.active()) {
+            if (status.state() != ModState.OUTDATED) {
                 return;
             }
             if (isGameRunning()) {
@@ -384,16 +407,22 @@ public class ReplayPausePointService {
     }
 
     static String renderCue(String replayId, int pauseAtSeconds, String label) {
-        return renderCue(replayId, new PausePoint(pauseAtSeconds, label), false, MIN_EVENT_LEAD_IN_SECONDS, List.of(), null);
+        return renderCue(replayId, new PausePoint(pauseAtSeconds, label), false, MIN_EVENT_LEAD_IN_SECONDS, List.of(), null, null, null);
     }
 
     static String renderCue(String replayId, PausePoint pausePoint, boolean fastForward, int eventLeadIn,
-                            List<TimelineEvent> events, String focusPlayer) {
+                            List<TimelineEvent> events, String focusPlayer, String reporterName, String offenderName) {
         StringBuilder cue = new StringBuilder("ReplayPausePoints = {\n")
                 .append("    replayId = ").append(luaString(replayId)).append(",\n");
         if (focusPlayer != null) {
             // player names are at most a few dozen characters; never cut one short, or it would not match
             cue.append("    focusPlayer = ").append(luaString(focusPlayer, 100)).append(",\n");
+        }
+        if (reporterName != null) {
+            cue.append("    reporter = ").append(luaString(reporterName, 100)).append(",\n");
+        }
+        if (offenderName != null) {
+            cue.append("    offender = ").append(luaString(offenderName, 100)).append(",\n");
         }
         cue
                 .append("    fastForward = ").append(fastForward).append(",\n")
@@ -421,6 +450,10 @@ public class ReplayPausePointService {
     }
 
     /** ARGB text colours as the game expects them; past events are greyed out by the mod. */
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
     static String colorOf(Role role) {
         if (role == null) {
             return "ffffffff";

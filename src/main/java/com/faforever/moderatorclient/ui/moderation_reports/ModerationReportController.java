@@ -21,6 +21,7 @@ import com.faforever.moderatorclient.api.domain.ModerationReportService;
 import com.faforever.moderatorclient.api.domain.UserService;
 import com.faforever.moderatorclient.config.ApplicationPaths;
 import com.faforever.moderatorclient.config.TemplateAndReasonConfig;
+import com.faforever.moderatorclient.replay.IncidentTimecodeParser;
 import com.faforever.moderatorclient.replay.ReplayLauncher;
 import com.faforever.moderatorclient.replay.ReplayPausePointService;
 import com.faforever.moderatorclient.replay.ReplayStorageService;
@@ -45,6 +46,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.base.Strings;
 import javafx.application.Platform;
+import javafx.beans.binding.Bindings;
 import javafx.beans.property.LongProperty;
 import javafx.beans.property.SimpleLongProperty;
 import javafx.beans.property.SimpleObjectProperty;
@@ -55,6 +57,7 @@ import javafx.collections.transformation.SortedList;
 import javafx.concurrent.Task;
 import javafx.fxml.FXML;
 import javafx.geometry.Insets;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
@@ -161,6 +164,7 @@ public class ModerationReportController implements Controller<Region> {
     private final UserService userService;
     private final ReplayStorageService replayStorageService;
     private final ReplayLauncher replayLauncher;
+    private final ReplayPausePointService replayPausePointService;
     public Button createReportForumReporterButton;
     public Button createReportForumOffenderButton;
     public TableColumn lastActivity;
@@ -403,11 +407,117 @@ public class ModerationReportController implements Controller<Region> {
                 && Objects.equals(report.getGame().getId(), gameId)
                 ? report.getGameIncidentTimecode()
                 : null;
+        if (!offerModInstallOnce()) {
+            return; // cancelled: the replay is not started
+        }
+        if (needsPauseTimePrompt(incidentTimecode)) {
+            Optional<String> chosen = askForPauseTime(incidentTimecode);
+            if (chosen.isEmpty()) {
+                return; // cancelled: the replay is not started
+            }
+            incidentTimecode = chosen.get();
+        }
         ReplayTimeline timeline = replayTimeline;
         boolean timelineMatches = timeline != null && Objects.equals(timeline.gameId(), gameId);
         List<ReplayPausePointService.TimelineEvent> events = timelineMatches ? timeline.events() : List.of();
         String focusPlayer = timelineMatches ? timeline.offenderReplayName() : null;
-        replayLauncher.downloadAndOpen(gameId, incidentTimecode, events, focusPlayer);
+        replayLauncher.downloadAndOpen(gameId, incidentTimecode, events, focusPlayer,
+                timelineMatches ? timeline.reporterReplayName() : null, focusPlayer);
+    }
+
+    /**
+     * The first Start Replay without the Replay Pause Points mod offers to install it; after that answer it is
+     * never asked again, and Settings is where to change it. Returns false when the user cancels the replay.
+     */
+    private boolean offerModInstallOnce() {
+        LocalPreferences.TabSettings settings = localPreferences.getTabSettings();
+        if (settings.isReplayPauseModInstallOffered()) {
+            return true;
+        }
+        ReplayPausePointService.ModStatus status;
+        try {
+            status = replayPausePointService.describeMod();
+        } catch (RuntimeException e) {
+            log.warn("Could not check whether the Replay Pause Points mod is installed", e);
+            return true;
+        }
+        if (status.state() != ReplayPausePointService.ModState.NOT_INSTALLED) {
+            return true;
+        }
+
+        ButtonType install = new ButtonType("Install and Start", ButtonBar.ButtonData.OK_DONE);
+        ButtonType skip = new ButtonType("Start Without", ButtonBar.ButtonData.NO);
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION, "", install, skip, ButtonType.CANCEL);
+        alert.setTitle("Start Replay");
+        alert.setHeaderText("Install the Replay Pause Points mod?");
+        alert.setContentText("""
+                The mod pauses the replay at the report's incident time, fast-forwards to it, watches from the \
+                reported player's view and lists the report's events and chat in-game.
+
+                It is copied into your FA mods folder and enabled in Game.prefs. You are asked only this once: \
+                Settings > Replay Pause Points can install it later and has more information.""");
+        alert.getDialogPane().setMinHeight(Region.USE_PREF_SIZE);
+        if (startReplayButton.getScene() != null) {
+            alert.initOwner(startReplayButton.getScene().getWindow());
+        }
+        applyCurrentTheme(alert.getDialogPane().getScene());
+        Optional<ButtonType> answer = alert.showAndWait();
+        if (answer.isEmpty() || answer.get() == ButtonType.CANCEL) {
+            return false; // not answered: ask again next time
+        }
+        settings.setReplayPauseModInstallOffered(true);
+        if (answer.get() == install) {
+            try {
+                replayPausePointService.installMod();
+            } catch (IOException | RuntimeException e) {
+                log.warn("Could not install the Replay Pause Points mod from Start Replay", e);
+                Alert failed = new Alert(Alert.AlertType.WARNING,
+                        "The mod could not be installed: " + (e.getMessage() == null ? e : e.getMessage())
+                                + "\n\nThe replay starts without it. Settings > Replay Pause Points can try again.");
+                failed.setHeaderText("Replay Pause Points");
+                if (startReplayButton.getScene() != null) {
+                    failed.initOwner(startReplayButton.getScene().getWindow());
+                }
+                applyCurrentTheme(failed.getDialogPane().getScene());
+                failed.showAndWait();
+            }
+        }
+        return true;
+    }
+
+    private boolean needsPauseTimePrompt(String incidentTimecode) {
+        LocalPreferences.TabSettings settings = localPreferences.getTabSettings();
+        return settings.isAutoPauseReplayAtIncidentCheckBox()
+                && settings.isAskForPauseTimeWhenUnreadableCheckBox()
+                && IncidentTimecodeParser.parse(incidentTimecode).isEmpty();
+    }
+
+    /**
+     * Asks when to pause because the report's timecode has no readable time. Returns the time typed, an empty
+     * string for no pause, or empty when cancelled.
+     */
+    private Optional<String> askForPauseTime(String incidentTimecode) {
+        ButtonType pauseThere = new ButtonType("Pause There", ButtonBar.ButtonData.OK_DONE);
+        ButtonType noPause = new ButtonType("No Pause", ButtonBar.ButtonData.OTHER);
+        TextInputDialog dialog = new TextInputDialog();
+        dialog.setTitle("Start Replay");
+        dialog.setHeaderText(incidentTimecode == null || incidentTimecode.isBlank()
+                ? "The report has no incident timecode."
+                : "The incident timecode \"" + incidentTimecode.strip() + "\" has no readable game time.");
+        dialog.setContentText("Pause at (HH:MM:SS, MM:SS or minutes):");
+        dialog.getDialogPane().getButtonTypes().setAll(pauseThere, noPause, ButtonType.CANCEL);
+        if (startReplayButton.getScene() != null) {
+            dialog.initOwner(startReplayButton.getScene().getWindow());
+        }
+        applyCurrentTheme(dialog.getDialogPane().getScene());
+        Node pauseButton = dialog.getDialogPane().lookupButton(pauseThere);
+        // only a time the replay can use enables "Pause There"
+        pauseButton.disableProperty().bind(Bindings.createBooleanBinding(
+                () -> IncidentTimecodeParser.parse(dialog.getEditor().getText()).isEmpty(),
+                dialog.getEditor().textProperty()));
+        dialog.setResultConverter(button -> button == pauseThere ? dialog.getEditor().getText()
+                : button == noPause ? "" : null);
+        return dialog.showAndWait();
     }
 
     private void removeTrailingComma(StringBuilder sb) {
@@ -2311,7 +2421,7 @@ public class ModerationReportController implements Controller<Region> {
             if (!isSelectedReportGame(reportId, gameId)) {
                 return;
             }
-            replayTimeline = new ReplayTimeline(gameId, timeline, offenderName);
+            replayTimeline = new ReplayTimeline(gameId, timeline, reporterName, offenderName);
             copyModeratorEventsButton.setId(moderatorEventsLog);
             copyModeratorEventsButton.setText("Copy Moderator Events");
             refreshOpenLogsInNotepadPlusPlusVisibility();
@@ -2326,10 +2436,10 @@ public class ModerationReportController implements Controller<Region> {
 
     /**
      * The moderator events last shown for a game, handed to the replay so they can be listed in-game, and
-     * the offender's name as the replay knows it, so the replay can focus that player.
+     * the reporter's and offender's names as the replay knows them, to show and focus them in-game.
      */
     private record ReplayTimeline(String gameId, List<ReplayPausePointService.TimelineEvent> events,
-                                  String offenderReplayName) {
+                                  String reporterReplayName, String offenderReplayName) {
     }
 
     /** User id to the name the player had in this game, from the replay's army options. */
@@ -2694,19 +2804,63 @@ public class ModerationReportController implements Controller<Region> {
                     messageColor = Color.WHITE;
                 }
 
-                textFlow.getChildren().addAll(
+                List<Text> lineNodes = List.of(
                         styledText(lineNumPad + " ", Color.DIMGRAY),
                         styledText(m.group(2) + "  ", Color.GRAY),
                         styledText(senderPad + "  ", senderColor),
                         styledText(receiverPad + "  ", Color.DIMGRAY),
-                        styledText(m.group(5), messageColor),
-                        newline()
-                );
+                        styledText(m.group(5), messageColor));
+                linkToReplay(lineNodes, m.group(2).replace("[", "").replace("]", "").strip(), rawSender.strip());
+                textFlow.getChildren().addAll(lineNodes);
+                textFlow.getChildren().add(newline());
             } else {
                 appendHighlightedLine(textFlow, line, offenderName, reporterName);
                 textFlow.getChildren().add(newline());
             }
         }
+    }
+
+    /**
+     * Makes a chat or moderator-event line start the replay at its time, from the view of the player who caused
+     * it: double-click, or right-click for the menu. The pause lands "Pause earlier by (s)" before the line.
+     */
+    private void linkToReplay(List<Text> lineNodes, String time, String player) {
+        if (player == null || player.isBlank() || IncidentTimecodeParser.parse(time).isEmpty()) {
+            return; // "N/A" or a line at 0:00 has no moment to jump to
+        }
+        String label = "Start Replay at " + time + " from " + player + "'s view";
+        for (Text node : lineNodes) {
+            node.setCursor(javafx.scene.Cursor.HAND);
+            node.setOnMouseClicked(event -> {
+                if (event.getButton() == javafx.scene.input.MouseButton.PRIMARY && event.getClickCount() == 2) {
+                    startReplayAt(time, player);
+                }
+            });
+            node.setOnContextMenuRequested(event -> {
+                javafx.scene.control.MenuItem start = new javafx.scene.control.MenuItem(label);
+                start.setOnAction(action -> startReplayAt(time, player));
+                new javafx.scene.control.ContextMenu(start).show(node, event.getScreenX(), event.getScreenY());
+                event.consume();
+            });
+        }
+    }
+
+    /** Starts the shown replay paused shortly before {@code time}, watching from {@code player}'s army. */
+    private void startReplayAt(String time, String player) {
+        ReplayTimeline timeline = replayTimeline;
+        String gameId = timeline != null ? timeline.gameId() : startReplayButton.getId();
+        if (gameId == null || gameId.isBlank()) {
+            return;
+        }
+        if (!offerModInstallOnce()) {
+            return; // cancelled: the replay is not started
+        }
+        boolean timelineMatches = timeline != null && Objects.equals(timeline.gameId(), gameId);
+        replayLauncher.downloadAndOpen(gameId, time,
+                timelineMatches ? timeline.events() : List.of(), player,
+                timelineMatches ? timeline.reporterReplayName() : null,
+                timelineMatches ? timeline.offenderReplayName() : null,
+                true);
     }
 
     private void appendHighlightedLine(TextFlow textFlow, String line, String offenderName, String reporterName) {
@@ -2827,13 +2981,14 @@ public class ModerationReportController implements Controller<Region> {
                     nameColor = Color.LIGHTYELLOW;
                 }
 
-                textFlow.getChildren().addAll(
+                List<Text> lineNodes = List.of(
                         styledText(rowNumberPad + " ", Color.DIMGRAY),
                         styledText(timestamp + "  ", Color.GRAY),
                         styledText(paddedName + "  ", nameColor),
-                        styledText(eventMessage, Color.WHITE),
-                        newline()
-                );
+                        styledText(eventMessage, Color.WHITE));
+                linkToReplay(lineNodes, matcher.group(1).strip(), name);
+                textFlow.getChildren().addAll(lineNodes);
+                textFlow.getChildren().add(newline());
             } else {
                 textFlow.getChildren().add(styledText(rowNumberPad + " ", Color.DIMGRAY));
                 appendHighlightedLine(textFlow, event, offenderName, reporterName);

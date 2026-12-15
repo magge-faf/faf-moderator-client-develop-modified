@@ -1,5 +1,5 @@
 name = "Replay Pause Points"
-version = 6
+version = 7
 copyright = "magge"
 description = "Pauses a replay at chosen game times, optionally fast-forwarding until shortly before. Click the panel to set a time, drag it to move it. An external tool can provide pause points and a clickable event list in /preferences/replay_pause_points.lua. Idea based on 'Pause replays at time' by Myxir."
 author = "magge"

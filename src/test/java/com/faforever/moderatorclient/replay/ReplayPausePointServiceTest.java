@@ -32,10 +32,12 @@ class ReplayPausePointServiceTest {
         String cue = ReplayPausePointService.renderCue("1", null, true, 7, java.util.List.of(
                 new ReplayPausePointService.TimelineEvent(65, "Offender", "Self-destructed 12 units",
                         ReplayPausePointService.Role.OFFENDER),
-                new ReplayPausePointService.TimelineEvent(-3, null, "x".repeat(200), null)), "OldName_[TAG]");
+                new ReplayPausePointService.TimelineEvent(-3, null, "x".repeat(200), null)), "OldName_[TAG]", "Reporter_1", null);
 
         assertTrue(cue.contains("focusPlayer = \"OldName_[TAG]\","));
         assertFalse(ReplayPausePointService.renderCue("1", 10, "x").contains("focusPlayer"));
+        assertTrue(cue.contains("reporter = \"Reporter_1\","));
+        assertFalse(cue.contains("offender ="), "no offender line without a name");
         assertTrue(cue.contains("fastForward = true,"));
         assertTrue(cue.contains("eventLeadIn = 7,"));
         assertTrue(cue.contains("    points = {\n    },"), "no pause point without a timecode");
