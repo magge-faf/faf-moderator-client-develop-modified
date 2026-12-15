@@ -25,6 +25,23 @@ Git / commit style
 - In a dirty worktree, stage only the intended hunks/files. Do not sweep unrelated changes into a commit.
 - If amending or rewriting commits, be deliberate and avoid touching unrelated work.
 
+Release notes / PR descriptions
+- The release workflow publishes the PR description as the GitHub release notes, and the Changelog tab renders them. Write every PR description that becomes a release in the tagged format, so the tab shows New / Improved / Fixed / Removed labels and filter chips.
+- Group changes under one `### Area` heading per user-facing area (for example `### Replays`, `### Reports`, `### Settings`), and start every bullet with exactly one of `New:`, `Improved:`, `Fixed:` or `Removed:`.
+- One user-visible change per bullet, in plain words for moderators; no internal class names, no test or refactor-only items.
+- Older releases without tags stay as they are; do not rewrite them.
+- Example:
+  ```
+  ### Replays
+  - New: Start Replay pauses at the report's incident time
+  - Improved: fast-forward picks the fastest speed the PC gains from
+  - Fixed: "17 26" is read as a time
+
+  ### Reports
+  - New: stats under Search Forum Offender
+  - Removed: the old pause panel
+  ```
+
 Code change style
 - Fix the root cause, not just the visible symptom.
 - Remove noisy steady-state logging when it is not useful.
