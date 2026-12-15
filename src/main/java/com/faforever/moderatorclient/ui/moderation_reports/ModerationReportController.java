@@ -181,7 +181,8 @@ public class ModerationReportController implements Controller<Region> {
     /** Pieces of the "Copy All for AI" text for the selected game; null until that part has loaded. */
     private String aiChatLog;
     private String aiModeratorEvents;
-    private String aiPrompt;
+    /** The report the AI-copy parts above were loaded for. */
+    private String aiReportId;
     @FXML
     public Text moderatorStatisticsLastWeekText;
     @FXML
@@ -426,10 +427,32 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     public void onCopyAllForAi() {
-        if (aiChatLog == null || aiModeratorEvents == null) {
+        ModerationReportFX report = currentlySelectedItemNotNull;
+        if (aiChatLog == null || aiModeratorEvents == null || report == null
+                || !Objects.equals(aiReportId, report.getId())) {
             return;
         }
-        copyWithFeedback(copyAllForAiButton, buildAllForAiText(aiChatLog, aiModeratorEvents, aiPrompt));
+        // read now, so a prompt edited in Settings after the replay loaded is the one copied
+        copyWithFeedback(copyAllForAiButton, buildAllForAiText(aiChatLog, aiModeratorEvents, gamingModeratorPrompt(report)));
+    }
+
+    /** The AI prompt from templateGamingModeratorTask.txt, with this report's offender and reporter filled in. */
+    private String gamingModeratorPrompt(ModerationReportFX report) {
+        String offenderNames = report.getReportedUsers() == null ? "" : report.getReportedUsers().stream()
+                .map(PlayerFX::getRepresentation)
+                .collect(Collectors.joining(", "));
+        String reporter = report.getReporter() == null ? "" : String.valueOf(report.getReporter().getRepresentation());
+        Path template = ApplicationPaths.resolveConfigurationFile("templateGamingModeratorTask.txt");
+        StringBuilder prompt = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new FileReader(template.toFile()))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                prompt.append(line.replace("%offenderNames%", offenderNames).replace("%reporter%", reporter)).append("\n");
+            }
+        } catch (IOException e) {
+            log.warn("Failed to read gaming moderator task template", e);
+        }
+        return prompt.toString();
     }
 
     /** Full chat log, then every moderator event, then the AI prompt last so it reads as the instruction. */
@@ -444,10 +467,18 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     private void resetCopyAllForAi() {
+        aiReportId = null;
         aiChatLog = null;
         aiModeratorEvents = null;
-        aiPrompt = null;
         refreshCopyAllForAiState();
+    }
+
+    /** Keeps a loaded log part for "Copy All for AI"; a part of another report first clears the old parts. */
+    private void claimCopyAllForAi(String reportId) {
+        if (!Objects.equals(aiReportId, reportId)) {
+            resetCopyAllForAi();
+            aiReportId = reportId;
+        }
     }
 
     private void refreshCopyAllForAiState() {
@@ -1691,6 +1722,10 @@ public class ModerationReportController implements Controller<Region> {
         reportedPlayersOfCurrentlySelectedReport.setAll(reportedUsers);
         accountPlayersOfCurrentlySelectedReport.setAll(getReportAccountRows(newValue));
         currentlySelectedItemNotNull = newValue;
+        // without auto-load nothing reloads the logs, so the previous report's parts must not stay copyable
+        if (!Objects.equals(aiReportId, newValue.getId())) {
+            resetCopyAllForAi();
+        }
 
         copyReportIdButton.setText("Report ID: " + newValue.getId());
         copyReportIdButton.setId(newValue.getId());
@@ -2375,27 +2410,9 @@ public class ModerationReportController implements Controller<Region> {
                                 Please note that new replays may take some time to become accessible when they got immediately reported after a game.
                                 Additionally, legacy replays are hosted on a separate server, which may occasionally experience issues requiring a restart.""");
                     } else {
-                        String offenderNames = report.getReportedUsers().stream()
-                                .map(PlayerFX::getRepresentation)
-                                .collect(Collectors.joining(", "));
-                        String reporter = String.valueOf(report.getReporter().getRepresentation());
-                        String filePathGamingModeratorTask = ApplicationPaths.resolveConfigurationFile("templateGamingModeratorTask.txt").toString();
-                        StringBuilder contentGamingModeratorTask = new StringBuilder();
-                        try (BufferedReader br = new BufferedReader(new FileReader(filePathGamingModeratorTask))) {
-                            String line;
-                            while ((line = br.readLine()) != null) {
-                                line = line.replace("%offenderNames%", offenderNames);
-                                line = line.replace("%reporter%", reporter);
-
-                                contentGamingModeratorTask.append(line).append("\n");
-                            }
-                        } catch (IOException e) {
-                            log.warn("Failed to read gaming moderator task template", e);
-                        }
-
                         try {
                             processAndDisplayReplay(reportId, gameId, header, tempFilePath,
-                                    String.valueOf(contentGamingModeratorTask), game, report);
+                                    gamingModeratorPrompt(report), game, report);
                         } catch (Exception e) {
                             log.error("An error occurred while processing and displaying the replay", e);
                         }
@@ -2571,6 +2588,7 @@ public class ModerationReportController implements Controller<Region> {
             replayTimeline = new ReplayTimeline(reportId, gameId, timeline, reporterName, offenderName);
             copyModeratorEventsButton.setId(moderatorEventsLog);
             copyModeratorEventsButton.setText("Copy Moderator Events");
+            claimCopyAllForAi(reportId);
             aiModeratorEvents = moderatorEventsLog;
             refreshCopyAllForAiState();
             refreshOpenLogsInNotepadPlusPlusVisibility();
@@ -2778,8 +2796,8 @@ public class ModerationReportController implements Controller<Region> {
                     }
                     copyChatLogButton.setId(chatLogFiltered.toString());
                     copyChatLogButton.setText("Copy Chat Log");
+                    claimCopyAllForAi(reportId);
                     aiChatLog = chatLogWithoutPrompt;
-                    aiPrompt = promptAI;
                     refreshCopyAllForAiState();
                     refreshOpenLogsInNotepadPlusPlusVisibility();
 
