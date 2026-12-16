@@ -6,8 +6,7 @@ on:
       - Dependabot Build
     types:
       - completed
-    branches:
-      - nightly
+    # No branches filter: for workflow_run it matches the PR's own branch (dependabot/...), not its target.
 
 permissions:
   contents: write
@@ -15,7 +14,7 @@ permissions:
 
 jobs:
   enable-auto-merge:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository }}
     runs-on: ubuntu-latest
 
     steps:
@@ -38,17 +37,19 @@ jobs:
               ;;
           esac
 
+          HEAD_SHA=$(jq -r '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")
+
           PR_NUMBER=$(gh pr list \
             --repo "$GITHUB_REPOSITORY" \
             --head "$PR_BRANCH" \
             --base nightly \
             --state open \
-            --json number \
-            --jq '.[0].number // empty')
+            --json number,author,isCrossRepository \
+            --jq '[.[] | select(.author.login == "app/dependabot" and (.isCrossRepository | not))][0].number // empty')
 
           if [ -z "$PR_NUMBER" ]; then
             echo "No open nightly Dependabot PR found for $PR_BRANCH."
             exit 0
           fi
 
-          gh pr merge --repo "$GITHUB_REPOSITORY" --squash --delete-branch "$PR_NUMBER"
+          gh pr merge --repo "$GITHUB_REPOSITORY" --squash --delete-branch --match-head-commit "$HEAD_SHA" "$PR_NUMBER"
