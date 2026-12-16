@@ -3,6 +3,8 @@ package com.faforever.moderatorclient.api;
 import com.faforever.commons.api.elide.ElideEntity;
 import com.github.jasminb.jsonapi.JSONAPIDocument;
 import com.github.jasminb.jsonapi.ResourceConverter;
+import com.github.jasminb.jsonapi.exceptions.ResourceParseException;
+import com.github.jasminb.jsonapi.models.errors.Errors;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -43,6 +45,10 @@ public class JsonApiMessageConverter extends AbstractHttpMessageConverter<Object
 
             return document.get();
         } catch (Exception e) {
+            if (clazz == Errors.class && e instanceof ResourceParseException) {
+                // This is how the library hands over a successfully parsed error response.
+                throw e;
+            }
             log.error("Unable to convert JsonApi message of class {}", clazz, e);
             throw e;
         }

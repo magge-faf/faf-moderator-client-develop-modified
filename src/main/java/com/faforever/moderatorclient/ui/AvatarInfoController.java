@@ -1,5 +1,6 @@
 package com.faforever.moderatorclient.ui;
 
+import com.faforever.commons.api.dto.ApiException;
 import com.faforever.moderatorclient.api.domain.AvatarService;
 import com.faforever.moderatorclient.ui.domain.AvatarFX;
 import javafx.scene.control.Hyperlink;
@@ -14,15 +15,19 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.context.annotation.Scope;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.stereotype.Component;
 import org.springframework.util.Assert;
+import org.springframework.web.client.RestClientException;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 @Component
 @Scope(BeanDefinition.SCOPE_PROTOTYPE)
@@ -92,13 +97,19 @@ public class AvatarInfoController implements Controller<Pane> {
                 return;
             }
 
-            if (bufferedImage.getWidth() == 40 && bufferedImage.getHeight() == 20) {
-                avatarImageFile = selectedFile;
-                imageView.setImage(new Image(avatarImageFile.toURI().toString()));
-            } else {
+            if (bufferedImage.getWidth() != 40 || bufferedImage.getHeight() != 20) {
                 ViewHelper.errorDialog("Invalid image", "The avatar size has to be 40x20px");
+                return;
             }
 
+            Optional<String> oversizedMessage = AvatarUploadMessages.describeOversizedFile(Files.readAllBytes(selectedFile.toPath()));
+            if (oversizedMessage.isPresent()) {
+                ViewHelper.errorDialog("Avatar file too large", oversizedMessage.get());
+                return;
+            }
+
+            avatarImageFile = selectedFile;
+            imageView.setImage(new Image(avatarImageFile.toURI().toString()));
         }
     }
 
@@ -117,14 +128,35 @@ public class AvatarInfoController implements Controller<Pane> {
                 if (!avatarUpdateConfirmed) {
                     return;
                 }
-                avatarService.reuploadAvatar(avatarFX.getId(), tooltipTextField.getText(), avatarImageFile);
+                if (!tryUpload(() -> avatarService.reuploadAvatar(avatarFX.getId(), tooltipTextField.getText(), avatarImageFile))) {
+                    return;
+                }
             }
             avatarFX.setTooltip(tooltipTextField.getText());
         } else {
-            avatarService.uploadAvatar(tooltipTextField.getText(), avatarImageFile);
+            if (!tryUpload(() -> avatarService.uploadAvatar(tooltipTextField.getText(), avatarImageFile))) {
+                return;
+            }
         }
 
         close();
+    }
+
+    /**
+     * Keeps the dialog open on failure, so the moderator can pick another file without retyping the name.
+     */
+    private boolean tryUpload(Runnable upload) {
+        try {
+            upload.run();
+            return true;
+        } catch (ApiException e) {
+            // JsonApiErrorHandler already logged the status and the redacted response.
+            ViewHelper.errorDialog("Avatar upload rejected", AvatarUploadMessages.describeRejectedUpload(e.getMessage()));
+        } catch (RestClientException e) {
+            log.error("Avatar upload failed: {}", NestedExceptionUtils.getMostSpecificCause(e).getClass().getSimpleName());
+            ViewHelper.errorDialog("Avatar upload failed", "The avatar could not be uploaded: " + e.getMessage());
+        }
+        return false;
     }
 
     public void onCancel() {

@@ -17,6 +17,7 @@
         <RowConstraints/>
         <RowConstraints/>
         <RowConstraints/>
+        <RowConstraints/>
     </rowConstraints>
     <children>
         <Label text="Name / Tooltip:"/>
@@ -36,7 +37,7 @@
                 <Button alignment="CENTER_RIGHT" mnemonicParsing="false" onAction="#onChooseFile" text="choose file"/>
             </children>
         </HBox>
-        <HBox alignment="BOTTOM_RIGHT" GridPane.columnIndex="1" GridPane.columnSpan="2147483647" GridPane.rowIndex="3"
+        <HBox alignment="BOTTOM_RIGHT" GridPane.columnIndex="1" GridPane.columnSpan="2147483647" GridPane.rowIndex="4"
               GridPane.vgrow="ALWAYS">
             <children>
                 <Button defaultButton="true" mnemonicParsing="false" onAction="#onSave" text="Save changes"/>
@@ -50,8 +51,10 @@
                 <Insets top="20.0"/>
             </GridPane.margin>
         </HBox>
-        <Label text="URL:" GridPane.rowIndex="2"/>
-        <Hyperlink fx:id="hyperlink" text="Hyperlink" GridPane.columnIndex="1" GridPane.rowIndex="2"/>
+        <Label text="PNG, 40x20 px, at most 4,096 bytes. Metadata (e.g. an embedded color profile) is not needed and takes up a lot of space: export the image without it."
+               maxWidth="400.0" minHeight="-Infinity" wrapText="true" GridPane.columnIndex="1" GridPane.rowIndex="2"/>
+        <Label text="URL:" GridPane.rowIndex="3"/>
+        <Hyperlink fx:id="hyperlink" text="Hyperlink" GridPane.columnIndex="1" GridPane.rowIndex="3"/>
     </children>
     <padding>
         <Insets bottom="10.0" left="10.0" right="10.0" top="10.0"/>

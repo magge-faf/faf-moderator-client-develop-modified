@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+# Keep the settings from the CodeRabbit UI for everything not set here.
+# Without this, the file would replace them with the schema defaults.
+inheritance: true
+
+reviews:
+  auto_review:
+    enabled: true
+    # Review PRs into every branch (e.g. nightly -> release), not only the default branch.
+    base_branches:
+      - ".*"
