@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.context.annotation.Scope;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.stereotype.Component;
 import org.springframework.util.Assert;
 import org.springframework.web.client.RestClientException;
@@ -149,10 +150,10 @@ public class AvatarInfoController implements Controller<Pane> {
             upload.run();
             return true;
         } catch (ApiException e) {
-            log.warn("Avatar upload of '{}' rejected: {}", avatarImageFile.getName(), e.getMessage());
+            // JsonApiErrorHandler already logged the status and the redacted response.
             ViewHelper.errorDialog("Avatar upload rejected", AvatarUploadMessages.describeRejectedUpload(e.getMessage()));
         } catch (RestClientException e) {
-            log.error("Avatar upload of '{}' failed", avatarImageFile.getName(), e);
+            log.error("Avatar upload failed: {}", NestedExceptionUtils.getMostSpecificCause(e).getClass().getSimpleName());
             ViewHelper.errorDialog("Avatar upload failed", "The avatar could not be uploaded: " + e.getMessage());
         }
         return false;
