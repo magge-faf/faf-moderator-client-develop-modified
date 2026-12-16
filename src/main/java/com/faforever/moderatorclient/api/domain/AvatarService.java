@@ -11,6 +11,8 @@ import com.faforever.moderatorclient.api.dto.update.AvatarMetadata;
 import com.faforever.moderatorclient.config.EnvironmentProperties;
 import com.faforever.moderatorclient.mapstruct.AvatarAssignmentMapper;
 import com.faforever.moderatorclient.ui.domain.AvatarAssignmentFX;
+import com.github.rutledgepaulv.qbuilders.builders.QBuilder;
+import com.github.rutledgepaulv.qbuilders.conditions.Condition;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,6 +28,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Service
 @Slf4j
@@ -42,12 +45,21 @@ public class AvatarService {
         this.environmentProperties = environmentProperties;
     }
 
+    /**
+     * The API caches avatar queries for 5 minutes by their query parameters and doesn't evict them on uploads, edits
+     * or deletions. It also rejects unknown parameters, so an always-true condition is used to make the query unique.
+     */
+    private static Condition<?> bypassServerCache(QBuilder<?> filter) {
+        return filter.intNum("id").gt(-ThreadLocalRandom.current().nextInt(1, Integer.MAX_VALUE));
+    }
+
     public List<Avatar> getAllAvatars() {
         log.trace("Retrieving all avatars");
         ElideNavigatorOnCollection<Avatar> navigator = ElideNavigator.of(Avatar.class)
                 .collection()
                 .addInclude("assignments")
-                .addInclude("assignments.player");
+                .addInclude("assignments.player")
+                .setFilter(bypassServerCache(ElideNavigator.qBuilder()));
 
         List<Avatar> allAvatars = new ArrayList<>();
         int page = 1;
@@ -69,7 +81,7 @@ public class AvatarService {
                 .collection()
                 .addInclude("assignments")
                 .addInclude("assignments.player")
-                .setFilter(ElideNavigator.qBuilder().string(attribute).eq(pattern));
+                .setFilter(bypassServerCache(ElideNavigator.qBuilder().string(attribute).eq(pattern).and()));
 
         List<Avatar> result = fafApi.getAll(Avatar.class, navigator);
         log.trace("found {} avatars", result.size());
@@ -92,7 +104,7 @@ public class AvatarService {
                 .collection()
                 .addInclude("assignments")
                 .addInclude("assignments.player")
-                .setFilter(ElideNavigator.qBuilder().string(isNumeric ? "assignments.player.id" : "assignments.player.login").eq(pattern));
+                .setFilter(bypassServerCache(ElideNavigator.qBuilder().string(isNumeric ? "assignments.player.id" : "assignments.player.login").eq(pattern).and()));
 
         List<Avatar> result = fafApi.getAll(Avatar.class, navigator);
         log.trace("found {} avatars", result.size());
@@ -198,7 +210,8 @@ public class AvatarService {
         ElideNavigatorOnCollection<Avatar> navigator = ElideNavigator.of(Avatar.class)
                 .collection()
                 .addInclude("assignments")
-                .addInclude("assignments.player");
+                .addInclude("assignments.player")
+                .setFilter(bypassServerCache(ElideNavigator.qBuilder()));
 
         return fafApi.getPage(Avatar.class, navigator, pageSize, page, Collections.emptyMap());
     }
