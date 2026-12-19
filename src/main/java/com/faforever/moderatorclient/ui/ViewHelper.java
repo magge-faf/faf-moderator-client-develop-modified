@@ -599,6 +599,13 @@ public class ViewHelper {
         };
     }
 
+    /** Stores freshly loaded notes so the name tooltip can show them without another request. */
+    public static void cacheUserNotes(String userId, List<UserNoteFX> notes) {
+        if (userId != null && notes != null) {
+            noteCache.put(userId, notes);
+        }
+    }
+
     private static <T> void installNoteTooltipAndMenu(
             TableCell<T, ?> cell,
             Supplier<List<PlayerFX>> playersSupplier,
@@ -611,7 +618,9 @@ public class ViewHelper {
         tooltip.setShowDelay(javafx.util.Duration.millis(500));
         cell.setTooltip(tooltip);
 
-        cell.addEventHandler(MouseEvent.MOUSE_ENTERED, event -> {
+        // Load notes only when the tooltip actually opens (after the hover delay), not for every row the
+        // mouse passes over.
+        tooltip.setOnShowing(event -> {
             List<PlayerFX> players = playersSupplier.get();
             if (players == null || players.isEmpty()) {
                 tooltip.setText("");

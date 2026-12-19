@@ -628,8 +628,19 @@ public class UserManagementController implements Controller<SplitPane> {
         });
 
         featuredModFilterChoiceBox.getSelectionModel().selectedItemProperty().addListener((observable, oldValue, newValue) -> {
-            userLastGamesTable.getItems().clear();
+            PlayerFX shownUser = userSearchTableView.getSelectionModel().getSelectedItem();
+            if (shownUser != null && shownUser.getId().equals(lastSelectedUserId)) {
+                requestLastGames(shownUser);
+            } else {
+                userLastGamesTable.getItems().clear();
+            }
         });
+        lastGamesTab.selectedProperty().addListener((observable, wasSelected, isSelected) -> {
+            if (isSelected) {
+                loadPendingLastGames();
+            }
+        });
+        selectionLoadDelay.setOnFinished(event -> loadSelectedUserDetails());
 
         featuredModFilterChoiceBox.getItems().add(null);
         featuredModFilterChoiceBox.getSelectionModel().select(0);
@@ -674,6 +685,13 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     private String lastSelectedUserId = null;
+    private final PauseTransition selectionLoadDelay = new PauseTransition(javafx.util.Duration.millis(300));
+    /** Bumped per loaded selection; results of an older selection are dropped. FX thread only. */
+    private long selectionGeneration;
+    /** Bumped per Last Games request; results of an older request are dropped. FX thread only. */
+    private long lastGamesRequest;
+    /** User whose last games still have to load once the Last Games tab is opened. FX thread only. */
+    private PlayerFX lastGamesPendingFor;
 
     private void onSelectedUser() {
         ObservableList<PlayerFX> selectedUsers = userSearchTableView.getSelectionModel().getSelectedItems();
@@ -682,6 +700,18 @@ public class UserManagementController implements Controller<SplitPane> {
 
         if (selectedUsers == null || selectedUsers.isEmpty()) {
             lastSelectedUserId = null;
+            selectionLoadDelay.stop();
+            return;
+        }
+
+        // Clicking or arrowing through rows fires this for every row passed; load only the row the
+        // selection settles on.
+        selectionLoadDelay.playFromStart();
+    }
+
+    private void loadSelectedUserDetails() {
+        ObservableList<PlayerFX> selectedUsers = userSearchTableView.getSelectionModel().getSelectedItems();
+        if (selectedUsers == null || selectedUsers.isEmpty()) {
             return;
         }
 
@@ -694,13 +724,13 @@ public class UserManagementController implements Controller<SplitPane> {
             return;
         }
         lastSelectedUserId = user.getId();
+        long generation = ++selectionGeneration;
 
         // Clear data
         nameRecords.clear();
         userNameHistoryTableView.getSortOrder().clear();
         bans.clear();
         userBansTableView.getSortOrder().clear();
-        userLastGamesTable.getItems().clear();
         userLastGamesTable.getSortOrder().clear();
         userTeamkillsTableView.getSortOrder().clear();
         teamkills.clear();
@@ -711,44 +741,72 @@ public class UserManagementController implements Controller<SplitPane> {
         userGroups.clear();
         userGroupsTableView.getSortOrder().clear();
 
-        CompletableFuture.runAsync(() -> {
-            List<UserNoteFX> notes = userService.getUserNotes(user.getId());
-            List<NameRecordFX> names = user.getNames();
-            List<BanInfoFX> userBans = user.getBans();
-            List<AvatarAssignmentFX> avatars = user.getAvatarAssignments();
+        // Already part of the loaded account, no request needed
+        nameRecords.addAll(user.getNames());
+        bans.addAll(user.getBans());
+        avatarAssignments.addAll(user.getAvatarAssignments());
 
-            Platform.runLater(() -> {
-                userNotes.addAll(notes);
-                nameRecords.addAll(names);
-                bans.addAll(userBans);
-                avatarAssignments.addAll(avatars);
-            });
-
-            if (!userGroupsTab.isDisable()) {
-                permissionService.getPlayersUserGroups(user).thenAccept(playerGroups -> {
-                    Platform.runLater(() -> {
-                        userGroups.addAll(playerGroups);
-                        groupPermissions.addAll(
-                                playerGroups.stream()
-                                        .flatMap(userGroupFX -> userGroupFX.getPermissions().stream())
-                                        .distinct()
-                                        .toList()
-                        );
-                    });
+        String userId = user.getId();
+        CompletableFuture.supplyAsync(() -> userService.getUserNotes(userId))
+                .thenAccept(notes -> Platform.runLater(() -> {
+                    ViewHelper.cacheUserNotes(userId, notes);
+                    if (generation == selectionGeneration) {
+                        userNotes.addAll(notes);
+                    }
+                }))
+                .exceptionally(throwable -> {
+                    log.warn("Failed to load notes for user {}", userId, throwable);
+                    return null;
                 });
-            }
 
-            // Fetch last played 1k games from selected user
-            CompletableFuture
-                    .supplyAsync(() -> gamePlayerStatsMapper.map(
-                            userService.getLastThousandPlayedGamesByFeaturedMod(
-                                    user.getId(),
-                                    1,
-                                    featuredModFilterChoiceBox.getSelectionModel().getSelectedItem()
-                            )))
-                    .thenAccept(gamePlayerStats ->
-                            Platform.runLater(() -> userLastGamesTable.getItems().addAll(gamePlayerStats)));
-        });
+        if (!userGroupsTab.isDisable()) {
+            permissionService.getPlayersUserGroups(user).thenAccept(playerGroups -> Platform.runLater(() -> {
+                if (generation != selectionGeneration) {
+                    return;
+                }
+                userGroups.addAll(playerGroups);
+                groupPermissions.addAll(
+                        playerGroups.stream()
+                                .flatMap(userGroupFX -> userGroupFX.getPermissions().stream())
+                                .distinct()
+                                .toList()
+                );
+            }));
+        }
+
+        requestLastGames(user);
+    }
+
+    /** The last 1000 games are a heavy request, so they load only while the Last Games tab is open. */
+    private void requestLastGames(PlayerFX user) {
+        lastGamesRequest++;
+        userLastGamesTable.getItems().clear();
+        lastGamesPendingFor = user;
+        if (lastGamesTab.isSelected()) {
+            loadPendingLastGames();
+        }
+    }
+
+    private void loadPendingLastGames() {
+        PlayerFX user = lastGamesPendingFor;
+        if (user == null) {
+            return;
+        }
+        lastGamesPendingFor = null;
+        long request = ++lastGamesRequest;
+        FeaturedModFX featuredMod = featuredModFilterChoiceBox.getSelectionModel().getSelectedItem();
+        CompletableFuture
+                .supplyAsync(() -> gamePlayerStatsMapper.map(
+                        userService.getLastThousandPlayedGamesByFeaturedMod(user.getId(), 1, featuredMod)))
+                .thenAccept(gamePlayerStats -> Platform.runLater(() -> {
+                    if (request == lastGamesRequest) {
+                        userLastGamesTable.getItems().addAll(gamePlayerStats);
+                    }
+                }))
+                .exceptionally(throwable -> {
+                    log.warn("Failed to load last games for user {}", user.getId(), throwable);
+                    return null;
+                });
     }
 
     public void onUserSearch() {
