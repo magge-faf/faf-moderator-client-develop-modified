@@ -164,6 +164,30 @@ class SmurfVillageLookupTest {
     }
 
     @Test
+    void aValueAnotherWorkerFailedToQueryIsQueriedByTheAccountThatWaitedForIt() throws InterruptedException {
+        java.util.Map<String, PlayerFX> accounts = new java.util.LinkedHashMap<>();
+        accounts.put("1", player("1", null, HASH));
+        accounts.put("2", player("2", null, HASH));
+        java.util.concurrent.CountDownLatch bothStarted = new java.util.concurrent.CountDownLatch(2);
+        view.onProcessingPlayer = playerId -> bothStarted.countDown();
+        AtomicInteger calls = new AtomicInteger();
+        when(userService.findUsersForSmurfLookup(anyString(), anyCollection(), anyInt())).thenAnswer(invocation -> {
+            if (calls.incrementAndGet() == 1) {
+                // Fail only once the other account has found this value claimed and is waiting for it.
+                bothStarted.await();
+                Thread.sleep(200);
+                throw new ResourceAccessException("connection reset");
+            }
+            return List.of();
+        });
+        lookup.configure(hashAndIp(10, false), 2);
+
+        lookup.runBulk(accounts, false, new AtomicInteger(), progress -> {}, () -> false, checked -> {});
+
+        verify(userService, times(2)).findUsersForSmurfLookup(anyString(), anyCollection(), anyInt());
+    }
+
+    @Test
     void valuesOfALookupThatFailedStayAvailableForTheNextAccount() {
         when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt()))
                 .thenThrow(new ResourceAccessException("connection reset"))
@@ -259,8 +283,11 @@ class SmurfVillageLookupTest {
             logEntries.add(text);
         }
 
+        java.util.function.Consumer<String> onProcessingPlayer = playerId -> {};
+
         @Override
         public void showProcessingPlayer(String playerId) {
+            onProcessingPlayer.accept(playerId);
         }
 
         @Override

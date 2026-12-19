@@ -17,7 +17,6 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -90,7 +89,13 @@ final class SmurfVillageLookup {
     private final File autoContinueThresholdFile;
 
     private final Set<String> checkedAccounts = ConcurrentHashMap.newKeySet();
-    private final Map<SmurfLookupAttribute, Set<String>> checkedValues = new EnumMap<>(SmurfLookupAttribute.class);
+    /**
+     * Values claimed in this run, per attribute: the claim completes with true once the value was queried, and
+     * is removed and completes with false when its query failed or was cancelled, so another account can query
+     * it. A worker never waits on a claim while it holds an unsettled claim itself, so workers cannot deadlock.
+     */
+    private final Map<SmurfLookupAttribute, Map<String, CompletableFuture<Boolean>>> valueClaims =
+            new EnumMap<>(SmurfLookupAttribute.class);
     private final Set<String> autoContinueThresholdKeys = ConcurrentHashMap.newKeySet();
     /** Collects one account's log on its worker thread, so parallel lookups print whole blocks. */
     private final ThreadLocal<StringBuilder> logBuffer = new ThreadLocal<>();
@@ -116,7 +121,7 @@ final class SmurfVillageLookup {
         this.excludedItemsFile = configurationDirectory.resolve("excluded_items.json").toFile();
         this.autoContinueThresholdFile = configurationDirectory.resolve("auto_continue_threshold_values.json").toFile();
         for (SmurfLookupAttribute attribute : SmurfLookupAttribute.values()) {
-            checkedValues.put(attribute, ConcurrentHashMap.newKeySet());
+            valueClaims.put(attribute, new ConcurrentHashMap<>());
         }
         loadAutoContinueThresholdValues();
     }
@@ -132,7 +137,11 @@ final class SmurfVillageLookup {
     /** Forgets the accounts and values checked so far and lifts a pause. */
     void reset() {
         checkedAccounts.clear();
-        checkedValues.values().forEach(Set::clear);
+        valueClaims.values().forEach(claims -> {
+            // Nothing should wait on these between runs; complete them anyway so no waiter can hang.
+            claims.values().forEach(claim -> claim.complete(false));
+            claims.clear();
+        });
         paused = false;
     }
 
@@ -328,16 +337,15 @@ final class SmurfVillageLookup {
         // Load excluded items once for the entire attribute scan
         List<Map<String, Object>> excludedItems = loadExcludedItems();
 
-        Map<SmurfLookupAttribute, Set<String>> valuesByAttribute = new EnumMap<>(SmurfLookupAttribute.class);
+        Map<SmurfLookupAttribute, Set<String>> candidates = new EnumMap<>(SmurfLookupAttribute.class);
         for (SmurfLookupAttribute attribute : SmurfLookupAttribute.values()) {
             if (!attribute.isEnabled(currentSettings)) {
                 continue;
             }
-            Set<String> values = new HashSet<>();
+            Set<String> values = new LinkedHashSet<>();
             userFoundList.forEach(user -> values.addAll(attribute.values(user)));
-            Set<String> toProcess = filterLookupValues(values, attribute, excludedItems);
-            if (!toProcess.isEmpty()) {
-                valuesByAttribute.put(attribute, toProcess);
+            if (!values.isEmpty()) {
+                candidates.put(attribute, values);
             }
         }
 
@@ -345,22 +353,11 @@ final class SmurfVillageLookup {
         // so the recursive check below does not fetch them again.
         Map<String, PlayerFX> relatedAccounts = new LinkedHashMap<>();
 
-        Set<SmurfLookupAttribute> completedAttributes = EnumSet.noneOf(SmurfLookupAttribute.class);
-        try {
-            if (cancelRequested) {
-                showCancelNotice();
-                return;
-            }
-            lookupAttributes(valuesByAttribute, relatedAccounts, currentPlayer, excludedItems, completedAttributes);
-        } finally {
-            // Values are claimed before they are queried so parallel workers do not query them twice. Hand back
-            // the ones of attributes that were not completed (failure, cancel), so a later account can still
-            // query them.
-            valuesByAttribute.forEach((attribute, values) -> {
-                if (!completedAttributes.contains(attribute)) {
-                    checkedValues.get(attribute).removeAll(values);
-                }
-            });
+        // Values another worker was querying are taken over if that query fails, so none is lost.
+        Map<SmurfLookupAttribute, Set<String>> pendingElsewhere =
+                lookupUnclaimedValues(candidates, relatedAccounts, currentPlayer, excludedItems);
+        while (!pendingElsewhere.isEmpty() && !cancelRequested && awaitClaims(pendingElsewhere)) {
+            pendingElsewhere = lookupUnclaimedValues(pendingElsewhere, relatedAccounts, currentPlayer, excludedItems);
         }
 
         if (cancelRequested) {
@@ -388,15 +385,97 @@ final class SmurfVillageLookup {
         }
     }
 
-    /** Drops values already checked in this run and values on the exclusion list (logging the excluded ones). */
+    /**
+     * Claims and queries the {@code candidates} no other account has claimed yet, then settles those claims.
+     *
+     * @return the candidates another account is querying right now; wait for them with {@link #awaitClaims}
+     */
+    private Map<SmurfLookupAttribute, Set<String>> lookupUnclaimedValues(
+            Map<SmurfLookupAttribute, Set<String>> candidates, Map<String, PlayerFX> relatedAccounts,
+            PlayerFX currentPlayer, List<Map<String, Object>> excludedItems) {
+        Map<SmurfLookupAttribute, Set<String>> valuesByAttribute = new EnumMap<>(SmurfLookupAttribute.class);
+        Map<SmurfLookupAttribute, Set<String>> pendingElsewhere = new EnumMap<>(SmurfLookupAttribute.class);
+        Set<SmurfLookupAttribute> completedAttributes = EnumSet.noneOf(SmurfLookupAttribute.class);
+        try {
+            candidates.forEach((attribute, values) -> {
+                Set<String> pending = new LinkedHashSet<>();
+                Set<String> toProcess = filterLookupValues(values, attribute, excludedItems, pending);
+                if (!toProcess.isEmpty()) {
+                    valuesByAttribute.put(attribute, toProcess);
+                }
+                if (!pending.isEmpty()) {
+                    pendingElsewhere.put(attribute, pending);
+                }
+            });
+            if (!cancelRequested) {
+                lookupAttributes(valuesByAttribute, relatedAccounts, currentPlayer, excludedItems, completedAttributes);
+            }
+        } finally {
+            // Settle every claim taken above before this worker waits on anyone else's.
+            valuesByAttribute.forEach((attribute, values) ->
+                    settleClaims(attribute, values, completedAttributes.contains(attribute)));
+        }
+        return pendingElsewhere;
+    }
+
+    /** Completes this worker's claims: kept when queried, handed back when the query failed or was cancelled. */
+    private void settleClaims(SmurfLookupAttribute attribute, Set<String> values, boolean queried) {
+        Map<String, CompletableFuture<Boolean>> claims = valueClaims.get(attribute);
+        for (String value : values) {
+            CompletableFuture<Boolean> claim = claims.get(value);
+            if (claim == null) continue;
+            if (!queried) {
+                claims.remove(value, claim);
+            }
+            claim.complete(queried);
+        }
+    }
+
+    /** Waits until other accounts' claims on {@code values} are settled; false if interrupted. */
+    private boolean awaitClaims(Map<SmurfLookupAttribute, Set<String>> values) {
+        try {
+            for (Map.Entry<SmurfLookupAttribute, Set<String>> entry : values.entrySet()) {
+                Map<String, CompletableFuture<Boolean>> claims = valueClaims.get(entry.getKey());
+                for (String value : entry.getValue()) {
+                    CompletableFuture<Boolean> claim = claims.get(value);
+                    if (claim != null) {
+                        claim.get();
+                    }
+                }
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.util.concurrent.ExecutionException e) {
+            return true; // claims are only completed normally
+        }
+    }
+
+    /**
+     * Claims the values not yet claimed in this run, dropping values already queried and values on the exclusion
+     * list (logging the excluded ones).
+     *
+     * @param pendingElsewhere receives values another account claimed but has not finished querying
+     */
     private Set<String> filterLookupValues(Set<String> items, SmurfLookupAttribute attribute,
-                                           List<Map<String, Object>> excludedItems) {
-        Set<String> alreadyChecked = checkedValues.get(attribute);
+                                           List<Map<String, Object>> excludedItems, Set<String> pendingElsewhere) {
+        Map<String, CompletableFuture<Boolean>> claims = valueClaims.get(attribute);
         Set<String> toProcess = new LinkedHashSet<>();
         for (String item : items) {
             if (item == null || item.isBlank()) continue;
-            if (!alreadyChecked.add(item)) {
-                log.debug("Ignoring duplicate: {} [{}] already processed.", attribute.type(), item);
+            CompletableFuture<Boolean> claim = new CompletableFuture<>();
+            CompletableFuture<Boolean> existing;
+            // A claim handed back (false) between the lookup and the check is gone from the map: claim again.
+            while ((existing = claims.putIfAbsent(item, claim)) != null && Boolean.FALSE.equals(existing.getNow(null))) {
+                claims.remove(item, existing);
+            }
+            if (existing != null) {
+                if (existing.isDone()) {
+                    log.debug("Ignoring duplicate: {} [{}] already processed.", attribute.type(), item);
+                } else {
+                    pendingElsewhere.add(item);
+                }
                 continue;
             }
             boolean excluded = excludedItems.stream().anyMatch(excludedItem -> {
@@ -404,6 +483,7 @@ final class SmurfVillageLookup {
                 return excludedValue != null && item.equals(String.valueOf(excludedValue));
             });
             if (excluded) {
+                claim.complete(true); // settled: no account queries it in this run
                 if (!settings.suppressExcludedItems()) {
                     output(String.format("\n[excluded] [%s] = [%s] (in excluded_items.json, skipping)",
                             attribute.displayName(), item));
