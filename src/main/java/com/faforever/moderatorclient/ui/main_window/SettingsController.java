@@ -46,7 +46,7 @@ public class SettingsController implements Controller<Pane> {
     private final ReplayPausePointService replayPausePointService;
     private final com.faforever.moderatorclient.ui.NewFeatureBadgeService newFeatureBadgeService;
     @FXML
-    public Label newFeatureBadgesStatusLabel;
+    public Label debugStatusLabel;
 
     public VBox root;
     @FXML
@@ -575,18 +575,18 @@ public class SettingsController implements Controller<Pane> {
     }
 
     public void onDebugUpdateWindow() {
-        updaterDataFolderStatusLabel.setText("Loading latest GitHub release...");
+        debugStatusLabel.setText("Loading latest GitHub release...");
         Thread updateDebugThread = new Thread(() -> {
             try {
                 applicationUpdateService.fetchLatestRelease().ifPresentOrElse(
                         release -> Platform.runLater(() -> {
-                            updaterDataFolderStatusLabel.setText("Loaded " + release.displayName() + " from GitHub.");
+                            debugStatusLabel.setText("Loaded " + release.displayName() + " from GitHub.");
                             mainController.showUpdatePopupForDebug(release);
                         }),
-                        () -> Platform.runLater(() -> updaterDataFolderStatusLabel.setText("No GitHub release found."))
+                        () -> Platform.runLater(() -> debugStatusLabel.setText("No GitHub release found."))
                 );
             } catch (Exception e) {
-                Platform.runLater(() -> updaterDataFolderStatusLabel.setText("Failed to load latest release: " + e.getMessage()));
+                Platform.runLater(() -> debugStatusLabel.setText("Failed to load latest release: " + e.getMessage()));
                 log.warn("Failed to load latest release for updater debug window", e);
             }
         }, "update-debug-window");
@@ -728,7 +728,7 @@ public class SettingsController implements Controller<Pane> {
 
     public void onResetNewFeatureBadges() {
         int shown = newFeatureBadgeService.resetBadges();
-        newFeatureBadgesStatusLabel.setText("Reset: " + shown + " badge(s) shown again.");
+        debugStatusLabel.setText("Reset: " + shown + " badge(s) shown again.");
     }
 
     public void onOpenModsFolder() {
