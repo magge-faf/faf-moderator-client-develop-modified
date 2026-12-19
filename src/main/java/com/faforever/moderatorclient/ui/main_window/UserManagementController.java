@@ -106,8 +106,8 @@ import org.springframework.web.client.HttpClientErrorException;
 @Component
 @RequiredArgsConstructor
 public class UserManagementController implements Controller<SplitPane> {
-    private static final int DEFAULT_BULK_SMURF_LOOKUP_PARALLELISM = 4;
-    private static final int MAX_BULK_SMURF_LOOKUP_PARALLELISM = 8;
+    private static final int DEFAULT_BULK_SMURF_LOOKUP_PARALLELISM = 3;
+    private static final int MAX_BULK_SMURF_LOOKUP_PARALLELISM = 10;
 
     @FXML
     public Button checkTemporaryBansButton;
@@ -195,7 +195,7 @@ public class UserManagementController implements Controller<SplitPane> {
     // Snapshot of UI state captured on FX thread before each background task starts.
     // Background threads read this instead of touching live JavaFX nodes.
     private volatile SmurfLookupSettings smurfLookupSettings = SmurfLookupSettings.defaults();
-    private volatile int smurfLookupPageParallelism = DEFAULT_BULK_SMURF_LOOKUP_PARALLELISM;
+    private volatile int smurfLookupWorkerCount = DEFAULT_BULK_SMURF_LOOKUP_PARALLELISM;
 
     @FXML
     public Button checkRecentAccountsForSmurfsStopButton;
@@ -1366,6 +1366,7 @@ public class UserManagementController implements Controller<SplitPane> {
         resetPreviousStateSmurfVillageLookup();
         cancelRequestedByUser = false;
         Set<String> userIds = bansController.loadExistingBannedUserIds(filePath);
+        int workerCount = smurfLookupWorkerCount;
 
         if (userIds.isEmpty()) {
             Platform.runLater(() -> progressLabel.setText("Sync in banTab first."));
@@ -1377,39 +1378,10 @@ public class UserManagementController implements Controller<SplitPane> {
             private final AtomicInteger processedCount = new AtomicInteger();
 
             @Override
-            protected Void call() {
+            protected Void call() throws InterruptedException {
                 startTime = System.currentTimeMillis();
-                int total = userIds.size();
-                int count = 0;
-
-                Platform.runLater(() -> progressLabel.setText("Processing " + total + " users..."));
-
-                for (String userId : userIds) {
-                    if (isCancelled() || cancelRequestedByUser) break;
-
-                    try {
-                        final int processed = count + 1;
-                        Platform.runLater(() -> progressLabel.setText(processed + "/" + total + " users processed..."));
-
-                        // Lookup user synchronously only for Smurf Management
-                        if ("smurf management".equals(taskName)) {
-                            PlayerFX playerFX = findUserById(userId);
-                            if (playerFX != null) {
-                                ViewHelper.saveUserToJsonFile(playerFX, SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, "Added by Run Smurf Management");
-                            }
-                        }
-
-                        // Existing lookup call
-                        onSmurfVillageLookup(userId);
-
-                    } catch (Exception e) {
-                        log.error("Error processing user ID {}", userId, e);
-                    }
-
-                    count++;
-                    processedCount.set(count);
-                }
-
+                runBulkSmurfLookup(userIds, workerCount, "smurf management".equals(taskName),
+                        processedCount, progressLabel, this::isCancelled);
                 return null;
             }
 
@@ -1453,6 +1425,66 @@ public class UserManagementController implements Controller<SplitPane> {
         };
 
         new Thread(task).start();
+    }
+
+    /**
+     * Checks {@code userIds} with {@code workerCount} users in flight at once. Every API call still goes
+     * through the client-wide request limit, so more workers only keep that budget busy instead of idling
+     * on one response at a time. Each user's log is buffered on its worker thread and appended as one block,
+     * the already-checked sets are shared so a value is queried once per run, and threshold prompts are
+     * shown one at a time while the other workers wait.
+     */
+    private void runBulkSmurfLookup(Set<String> userIds, int workerCount, boolean saveToSmurfManagement,
+                                    AtomicInteger processedCount, Label progressLabel,
+                                    java.util.function.BooleanSupplier taskCancelled) throws InterruptedException {
+        int total = userIds.size();
+        int workers = Math.max(1, Math.min(workerCount, total));
+        Map<String, PlayerFX> refreshedPlayers = new ConcurrentHashMap<>();
+        Platform.runLater(() -> progressLabel.setText("Processing " + total + " users with " + workers + " worker(s)..."));
+
+        AtomicInteger threadNumber = new AtomicInteger();
+        ExecutorService executor = Executors.newFixedThreadPool(workers, runnable -> {
+            Thread thread = new Thread(runnable, "bulk-smurf-lookup-" + threadNumber.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            for (String userId : userIds) {
+                executor.execute(() -> {
+                    if (taskCancelled.getAsBoolean() || cancelRequestedByUser) {
+                        return;
+                    }
+                    try {
+                        if (saveToSmurfManagement && waitUntilLookupMayContinue(false)) {
+                            PlayerFX playerFX = findUserById(userId);
+                            if (playerFX != null) {
+                                refreshedPlayers.put(userId, playerFX);
+                            }
+                        }
+                        onSmurfVillageLookup(userId);
+                    } catch (RuntimeException e) {
+                        if (!isUserCancellation(e)) {
+                            log.error("Error processing user ID {}", userId, e);
+                        }
+                    }
+                    int processed = processedCount.incrementAndGet();
+                    Platform.runLater(() -> progressLabel.setText(
+                            processed + "/" + total + " users processed (" + workers + " worker(s))..."));
+                });
+            }
+            executor.shutdown();
+            while (!executor.awaitTermination(1, TimeUnit.SECONDS)) {
+                if (taskCancelled.getAsBoolean()) {
+                    cancelRequestedByUser = true;
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+            if (!refreshedPlayers.isEmpty()) {
+                ViewHelper.applyBulkPlayerUpdates(refreshedPlayers,
+                        SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, "Added by Run Smurf Management");
+            }
+        }
     }
 
     private String captureLookupOutput(Runnable lookupAction) {
@@ -1727,7 +1759,7 @@ public class UserManagementController implements Controller<SplitPane> {
         if (smurfLookupSettings.promptOnThreshold() && otherAccounts.size() > smurfLookupSettings.threshold()) {
             if (isAutoContinueThreshold(property, value)) {
                 otherAccounts = findOtherAccounts(
-                        userService.findUsersByAttribute(property, value, Integer.MAX_VALUE, smurfLookupPageParallelism),
+                        userService.findUsersByAttribute(property, value, Integer.MAX_VALUE, smurfLookupWorkerCount),
                         currentPlayer);
             } else {
                 ThresholdDecision decision = resolveThresholdDecision(value, property, displayAttr, otherAccounts, currentPlayer);
@@ -1754,12 +1786,12 @@ public class UserManagementController implements Controller<SplitPane> {
                         return;
                     }
                     case CONTINUE -> otherAccounts = findOtherAccounts(
-                            userService.findUsersByAttribute(property, value, Integer.MAX_VALUE, smurfLookupPageParallelism),
+                            userService.findUsersByAttribute(property, value, Integer.MAX_VALUE, smurfLookupWorkerCount),
                             currentPlayer);
                     case CONTINUE_ALWAYS -> {
                         saveAutoContinueThresholdValue(property, value);
                         otherAccounts = findOtherAccounts(
-                                userService.findUsersByAttribute(property, value, Integer.MAX_VALUE, smurfLookupPageParallelism),
+                                userService.findUsersByAttribute(property, value, Integer.MAX_VALUE, smurfLookupWorkerCount),
                                 currentPlayer);
                     }
                 }
@@ -1917,7 +1949,7 @@ public class UserManagementController implements Controller<SplitPane> {
                                             property,
                                             value,
                                             Integer.MAX_VALUE,
-                                            smurfLookupPageParallelism,
+                                            smurfLookupWorkerCount,
                                             fetchedAccountCount::set),
                                     currentPlayer),
                             displayAttr,
@@ -2436,7 +2468,7 @@ public class UserManagementController implements Controller<SplitPane> {
     private void captureSmurfCheckSettings(boolean forceEnableAllSettings) {
         SmurfLookupSettings settings = readSmurfLookupSettingsFromUi();
         smurfLookupSettings = forceEnableAllSettings ? settings.withAllLookupIdentifiersEnabled() : settings;
-        smurfLookupPageParallelism = readBulkSmurfLookupParallelism();
+        smurfLookupWorkerCount = readBulkSmurfLookupParallelism();
     }
 
     private void resetPreviousStateSmurfVillageLookup() {

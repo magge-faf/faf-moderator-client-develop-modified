@@ -348,9 +348,11 @@
                 <CheckBox fx:id="showOpenInNppButtonCheckBox"
                           text="Show Open in N++ button"/>
                 <HBox spacing="5" alignment="CENTER_LEFT">
-                    <Label text="Bulk smurf lookup worker count:"/>
+                    <Label text="Advanced: bulk smurf lookup workers:"/>
                     <TextField fx:id="bulkSmurfLookupWorkerCountTextField" prefWidth="50"/>
                 </HBox>
+                <Label wrapText="true" style="-fx-opacity: 0.75;"
+                       text="Advanced setting, the default of 3 is recommended. Sets how many users Check Temporary Bans and Run Smurf Management check at the same time. The server's request limit is always obeyed: more workers only keep requests going while the limit allows, and requests from other tabs wait in the same queue."/>
             </VBox>
         </Tab>
     </TabPane>
