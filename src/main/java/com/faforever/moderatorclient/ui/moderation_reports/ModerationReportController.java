@@ -2179,11 +2179,15 @@ public class ModerationReportController implements Controller<Region> {
         int batchSize = 2;
 
         activeApiRequests.incrementAndGet();
+        long refresh = ++reportRefreshGeneration;
         setReportStatsTitle("Stats (loading…)");
 
         // Step 1: Load initial reports quickly
         moderationReportService.getPageOfReports(1, initialPageSize).thenAccept(reportFxes -> {
             Platform.runLater(() -> {
+                if (refresh != reportRefreshGeneration) {
+                    return;
+                }
                 setReportStatsTitle("Stats (partial: first " + reportFxes.size() + ", loading rest…)");
                 itemList.setAll(reportFxes);
                 showInTableRepeatedOffenders(reportFxes);
@@ -2193,6 +2197,9 @@ public class ModerationReportController implements Controller<Region> {
             // Step 2: Load all reports in background
             moderationReportService.getAllReportsPaged(fullPageSize, batchSize)
                     .thenAccept(allReports -> Platform.runLater(() -> {
+                        if (refresh != reportRefreshGeneration) {
+                            return;
+                        }
                         ModerationReportFX previousSelection = reportTableView.getSelectionModel().getSelectedItem();
                         String previousSelectionId = previousSelection != null ? previousSelection.getId() : null;
 
@@ -2218,23 +2225,38 @@ public class ModerationReportController implements Controller<Region> {
                     }))
                     .exceptionally(throwable -> {
                         log.error("Error loading all reports", throwable);
-                        Platform.runLater(() -> setReportStatsTitle("Stats (partial: loading the rest failed)"));
+                        Platform.runLater(() -> {
+                            if (refresh == reportRefreshGeneration) {
+                                setReportStatsTitle("Stats (partial: loading the rest failed)");
+                            }
+                        });
                         return null;
                     })
-                    .whenComplete((result, throwable) -> {
-                        if (activeApiRequests.decrementAndGet() == 0) {
-                            synchronized (reportLock) {
-                                isFetchingReport = false;
-                            }
-                        }
-                    });
+                    .whenComplete((result, throwable) -> finishReportRequest());
 
         }).exceptionally(throwable -> {
             log.error("Error loading initial reports", throwable);
-            Platform.runLater(() -> setReportStatsTitle("Stats (loading failed)"));
+            Platform.runLater(() -> {
+                if (refresh == reportRefreshGeneration) {
+                    setReportStatsTitle("Stats (loading failed)");
+                }
+            });
+            // The full load never started, so release the refresh here or Refresh stays blocked.
+            finishReportRequest();
             return null;
         });
     }
+
+    private void finishReportRequest() {
+        if (activeApiRequests.decrementAndGet() == 0) {
+            synchronized (reportLock) {
+                isFetchingReport = false;
+            }
+        }
+    }
+
+    /** Bumped per refresh; results of an older refresh do not touch the table or title. FX thread only. */
+    private long reportRefreshGeneration;
 
     private void setReportStatsTitle(String title) {
         if (reportStatsTitleLabel != null) {

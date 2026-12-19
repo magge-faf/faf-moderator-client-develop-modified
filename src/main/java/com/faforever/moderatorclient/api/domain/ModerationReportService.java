@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.stream.Collectors;
 
 @Service
@@ -51,9 +52,12 @@ public class ModerationReportService {
 						.map(future -> {
 							try {
 								return future.join();
-							} catch (Exception e) {
-								log.warn("Failed to fetch a report page, skipping", e);
-								return List.<ModerationReportFX>of(); // empty list for failed pages
+							} catch (CompletionException e) {
+								// A missing page would look like the end of the data, so fail the whole load
+								// instead of returning it as complete.
+								throw e;
+							} catch (RuntimeException e) {
+								throw new CompletionException(e);
 							}
 						})
 						.toList();
