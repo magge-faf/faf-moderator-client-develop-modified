@@ -110,6 +110,23 @@ class FafApiCommunicationServiceTest {
     }
 
     @Test
+    void getManyKeepsOnePageSizeSoLaterPagesDoNotOverlap() {
+        EnvironmentProperties environmentProperties = new EnvironmentProperties();
+        environmentProperties.setMaxPageSize(10);
+        RecordingFafApiCommunicationService service = new RecordingFafApiCommunicationService(environmentProperties);
+
+        List<MapVersion> results = service.getMany(
+                MapVersion.class,
+                ElideNavigator.of(MapVersion.class).collection(),
+                25,
+                Collections.emptyMap());
+
+        // The server places page n at (n - 1) * size; a smaller last page would start inside page 1 or 2.
+        assertThat(results.size(), is(25));
+        assertThat(service.requestedPageSizes, contains(10, 10, 10));
+    }
+
+    @Test
     void hasPermissionReturnsFalseWhenMeResultIsMissing() {
         FafApiCommunicationService service = new FafApiCommunicationService(null, null, null, null, null, null, null, null, new EnvironmentProperties(), null);
 
