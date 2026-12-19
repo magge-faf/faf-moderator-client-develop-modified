@@ -2241,16 +2241,16 @@ public class UserManagementController implements Controller<SplitPane> {
             protected SmurfVillageLookup.BulkResult call() throws InterruptedException {
                 smurfVillageLookup.clearStopRequest();
 
-                List<PlayerFX> accounts = userService.findLatestRegistrations();
-
-                if (accounts == null || accounts.isEmpty()) {
-                    Platform.runLater(() -> statusTextRecentAccountsForSmurfs.setText("No accounts found."));
-                    return null;
-                }
-
                 LocalDate cutoffDate = LocalDate.now().minusDays(finalDaysBack - 1);
                 Instant cutoff = cutoffDate.atStartOfDay(ZoneId.systemDefault()).toInstant();
                 log.debug("Cutoff date: {}", cutoff);
+
+                List<PlayerFX> accounts = userService.findRecentlyActiveLatestRegistrations(cutoff);
+
+                if (accounts.isEmpty()) {
+                    Platform.runLater(() -> statusTextRecentAccountsForSmurfs.setText("No accounts found."));
+                    return null;
+                }
 
                 // Newest first, as the API returns them; the workers take them in this order.
                 java.util.Map<String, PlayerFX> recentAccounts = new java.util.LinkedHashMap<>();
