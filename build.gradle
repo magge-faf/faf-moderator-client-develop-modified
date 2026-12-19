@@ -95,6 +95,8 @@ description = 'faf-moderator-client'
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
+    // Spring 7 marks RestTemplate for removal; until it is replaced by RestClient that warning only hides others.
+    options.compilerArgs << "-Xlint:-removal"
     sourceCompatibility = '21'
 }
 
