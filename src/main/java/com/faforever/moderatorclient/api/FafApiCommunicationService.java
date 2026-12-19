@@ -182,8 +182,9 @@ public class FafApiCommunicationService {
                 try {
                     FafApiCommunicationService.class.wait(waitTime);
                 } catch (InterruptedException e) {
+                    // Do not let the request through uncounted: the caller was stopped while waiting.
                     Thread.currentThread().interrupt();
-                    return;
+                    throw new IllegalStateException("Interrupted while waiting for the API request budget", e);
                 }
             }
             currentTime = System.currentTimeMillis();
