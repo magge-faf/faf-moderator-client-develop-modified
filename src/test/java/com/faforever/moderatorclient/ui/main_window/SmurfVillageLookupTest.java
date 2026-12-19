@@ -47,9 +47,38 @@ class SmurfVillageLookupTest {
     }
 
     private static SmurfLookupSettings hashAndIp(int threshold, boolean prompt) {
+        return hashAndIp(threshold, prompt, false);
+    }
+
+    private static SmurfLookupSettings hashAndIp(int threshold, boolean prompt, boolean suppressNoMatches) {
         return new SmurfLookupSettings(
                 false, true, true, false, false, false, false, false, false,
-                threshold, prompt, false, false, false, false);
+                threshold, prompt, false, false, false, suppressNoMatches, false);
+    }
+
+    @Test
+    void valuesWithoutOtherAccountsAreListedUnlessSuppressed() {
+        PlayerFX current = player("1", IP, HASH);
+        when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt())).thenReturn(List.of(current));
+        lookup.configure(hashAndIp(10, false), 1);
+
+        lookup.lookup("1", current);
+
+        assertThat(view.log(), containsString("(no matches)"));
+    }
+
+    @Test
+    void suppressNoMatchesHidesValuesWithoutOtherAccounts() {
+        PlayerFX current = player("1", IP, HASH);
+        when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt())).thenReturn(List.of(current));
+        lookup.configure(hashAndIp(10, false, true), 1);
+
+        lookup.lookup("1", current);
+
+        String log = view.log();
+        assertThat(log.contains("(no matches)"), is(false));
+        assertThat(log.contains(HASH), is(false));
+        assertThat(log, containsString("== Checking PlayerID: 1 =="));
     }
 
     @Test

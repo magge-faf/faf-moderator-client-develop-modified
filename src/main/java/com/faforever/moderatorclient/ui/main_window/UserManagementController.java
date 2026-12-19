@@ -104,7 +104,7 @@ import javafx.scene.control.ButtonType;
 @Component
 @RequiredArgsConstructor
 public class UserManagementController implements Controller<SplitPane> {
-    private static final int DEFAULT_BULK_SMURF_LOOKUP_PARALLELISM = 3;
+    private static final int DEFAULT_BULK_SMURF_LOOKUP_PARALLELISM = 10;
     private static final int MAX_BULK_SMURF_LOOKUP_PARALLELISM = 10;
 
     @FXML
@@ -231,6 +231,7 @@ public class UserManagementController implements Controller<SplitPane> {
     public CheckBox onlyShowActiveAccountsCheckBox;
     public CheckBox suppressNoRelatedAccountsCheckBox;
     public CheckBox suppressExcludedItemsCheckBox;
+    public CheckBox suppressNoMatchesCheckBox;
 
     @Value("${faforever.vault.replay-download-url-format}")
     private String replayDownLoadFormat;
@@ -1906,6 +1907,7 @@ public class UserManagementController implements Controller<SplitPane> {
                 onlyShowActiveAccountsCheckBox.isSelected(),
                 suppressNoRelatedAccountsCheckBox.isSelected(),
                 suppressExcludedItemsCheckBox.isSelected(),
+                suppressNoMatchesCheckBox.isSelected(),
                 catchFirstLayerSmurfsOnlyCheckBox.isSelected());
     }
 
@@ -2199,6 +2201,15 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     private Timeline loadingAnimation;
+
+    private static Instant lastLoginOf(PlayerFX account) {
+        try {
+            return account == null || account.getLastLogin() == null ? null : account.getLastLogin().toInstant();
+        } catch (RuntimeException e) {
+            log.warn("Invalid last login format for account: {}", account.getId(), e);
+            return null;
+        }
+    }
     private String currentLoginText = "";
 
     public void checkRecentAccountsForSmurfs() {
@@ -2222,11 +2233,12 @@ public class UserManagementController implements Controller<SplitPane> {
         checkRecentAccountsForSmurfsButton.setDisable(true);
 
         final int finalDaysBack = daysBack;
-        Task<Void> task = new Task<>() {
-            private int count = 0;
+        Task<SmurfVillageLookup.BulkResult> task = new Task<>() {
+            private final AtomicInteger checkedCount = new AtomicInteger();
+            private int total;
 
             @Override
-            protected Void call() {
+            protected SmurfVillageLookup.BulkResult call() throws InterruptedException {
                 smurfVillageLookup.clearStopRequest();
 
                 List<PlayerFX> accounts = userService.findLatestRegistrations();
@@ -2240,40 +2252,30 @@ public class UserManagementController implements Controller<SplitPane> {
                 Instant cutoff = cutoffDate.atStartOfDay(ZoneId.systemDefault()).toInstant();
                 log.debug("Cutoff date: {}", cutoff);
 
+                // Newest first, as the API returns them; the workers take them in this order.
+                java.util.Map<String, PlayerFX> recentAccounts = new java.util.LinkedHashMap<>();
                 for (PlayerFX account : accounts) {
-                    // Honour pause and stop between accounts so the UI responds instantly
-                    if (!smurfVillageLookup.mayContinueWithNextAccount()) {
-                        break;
+                    Instant lastLoginTime = lastLoginOf(account);
+                    if (lastLoginTime != null && !lastLoginTime.isBefore(cutoff)) {
+                        recentAccounts.putIfAbsent(account.getId(), account);
                     }
-
-                    Instant lastLoginTime = null;
-                    try {
-                        if (account.getLastLogin() != null) {
-                            lastLoginTime = account.getLastLogin().toInstant();
-                        }
-                    } catch (Exception e) {
-                        log.warn("Invalid last login format for account: {}", account.getId(), e);
-                    }
-
-                    if (lastLoginTime == null || lastLoginTime.isBefore(cutoff)) {
-                        continue;
-                    }
-
-                    smurfVillageLookup.lookup(account.getId(), account);
-                    count++;
-
-                    final int currentCount = count;
-                    final String formattedDate = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-                            .withZone(ZoneId.systemDefault())
-                            .format(lastLoginTime);
-
-                    Platform.runLater(() -> {
-                        statusTextRecentAccountsForSmurfs.setText("Checked: " + currentCount);
-                        currentLoginText = "Last login: " + formattedDate;
-                    });
                 }
+                total = recentAccounts.size();
 
-                return null;
+                return smurfVillageLookup.runBulk(recentAccounts, false, checkedCount,
+                        progress -> Platform.runLater(() -> statusTextRecentAccountsForSmurfs.setText(
+                                "Checked: " + checkedCount.get() + "/" + total)),
+                        this::isCancelled,
+                        checked -> {
+                            Instant lastLoginTime = lastLoginOf(checked.getValue());
+                            if (lastLoginTime == null) {
+                                return;
+                            }
+                            String formattedDate = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+                                    .withZone(ZoneId.systemDefault())
+                                    .format(lastLoginTime);
+                            Platform.runLater(() -> currentLoginText = "Last login: " + formattedDate);
+                        });
             }
 
             @Override
@@ -2288,9 +2290,13 @@ public class UserManagementController implements Controller<SplitPane> {
             protected void succeeded() {
                 super.succeeded();
                 stopLoadingAnimation();
+                SmurfVillageLookup.BulkResult result = getValue();
                 Platform.runLater(() -> {
                     setStatusDone();
-                    statusTextRecentAccountsForSmurfs.setText("Completed: " + count + " accounts.");
+                    if (result != null) {
+                        statusTextRecentAccountsForSmurfs.setText((result.cancelled() ? "Stopped: " : "Completed: ")
+                                + checkedCount.get() + "/" + total + " accounts.");
+                    }
                     checkRecentAccountsForSmurfsButton.setDisable(false);
                 });
                 log.debug("Task completed successfully.");

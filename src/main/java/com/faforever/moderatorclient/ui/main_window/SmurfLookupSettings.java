@@ -15,6 +15,7 @@ record SmurfLookupSettings(
         boolean onlyShowActive,
         boolean suppressCleanOutput,
         boolean suppressExcludedItems,
+        boolean suppressNoMatches,
         boolean catchFirstLayerOnly) {
 
     private static final int DEFAULT_THRESHOLD = 10;
@@ -31,6 +32,7 @@ record SmurfLookupSettings(
                 false,
                 false,
                 DEFAULT_THRESHOLD,
+                false,
                 false,
                 false,
                 false,
@@ -62,6 +64,7 @@ record SmurfLookupSettings(
                 onlyShowActive,
                 suppressCleanOutput,
                 suppressExcludedItems,
+                suppressNoMatches,
                 catchFirstLayerOnly);
     }
 
@@ -81,6 +84,7 @@ record SmurfLookupSettings(
                 onlyShowActive,
                 suppressCleanOutput,
                 suppressExcludedItems,
+                suppressNoMatches,
                 catchFirstLayerOnly);
     }
 }

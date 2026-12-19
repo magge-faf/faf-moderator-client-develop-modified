@@ -241,7 +241,21 @@ final class SmurfVillageLookup {
      */
     BulkResult runBulk(Set<String> userIds, boolean saveToSmurfManagement, AtomicInteger processedCount,
                        Consumer<String> progress, BooleanSupplier taskCancelled) throws InterruptedException {
-        int total = userIds.size();
+        Map<String, PlayerFX> accounts = new LinkedHashMap<>();
+        userIds.forEach(userId -> accounts.put(userId, null));
+        return runBulk(accounts, saveToSmurfManagement, processedCount, progress, taskCancelled, ignored -> {});
+    }
+
+    /**
+     * Like {@link #runBulk(Set, boolean, AtomicInteger, Consumer, BooleanSupplier)} for accounts the caller may
+     * already hold (map values; {@code null} to fetch the account).
+     *
+     * @param onChecked called on the worker thread after each account was checked, with its map entry
+     */
+    BulkResult runBulk(Map<String, PlayerFX> accounts, boolean saveToSmurfManagement, AtomicInteger processedCount,
+                       Consumer<String> progress, BooleanSupplier taskCancelled,
+                       Consumer<Map.Entry<String, PlayerFX>> onChecked) throws InterruptedException {
+        int total = accounts.size();
         int workers = Math.max(1, Math.min(workerCount, total));
         Map<String, PlayerFX> refreshedPlayers = new ConcurrentHashMap<>();
         Object progressLock = new Object();
@@ -255,7 +269,8 @@ final class SmurfVillageLookup {
             return thread;
         });
         try {
-            for (String userId : userIds) {
+            for (Map.Entry<String, PlayerFX> account : accounts.entrySet()) {
+                String userId = account.getKey();
                 executor.execute(() -> {
                     if (taskCancelled.getAsBoolean() || cancelRequested) {
                         return;
@@ -267,7 +282,8 @@ final class SmurfVillageLookup {
                                 refreshedPlayers.put(userId, playerFX);
                             }
                         }
-                        lookup(userId, null);
+                        lookup(userId, account.getValue());
+                        onChecked.accept(account);
                     } catch (RuntimeException e) {
                         if (!isUserCancellation(e)) {
                             log.error("Error processing user ID {}", userId, e);
@@ -624,7 +640,10 @@ final class SmurfVillageLookup {
         }
 
         if (otherAccounts.isEmpty()) {
-            if (!onlyShowActive) localLog.append("\n(no matches)");
+            if (onlyShowActive || settings.suppressNoMatches()) {
+                return;
+            }
+            localLog.append("\n(no matches)");
         } else {
             if (currentPlayer != null) view.addAccount(currentPlayer);
             List<String> activeLines = new ArrayList<>();

@@ -573,7 +573,7 @@ public class LocalPreferences {
         String smurfVillageLookupTextField = "";
         String smurfOutputTextArea = "";
         String daysToCheckRecentAccountsTextField = "1";
-        String bulkSmurfLookupWorkerCountTextField = "3";
+        String bulkSmurfLookupWorkerCountTextField = "10";
         String desyncCheckGamesCountField = "25";
         // Days of history for game analysis; blank loads all games
         String ratingCheckDaysField = "365";
@@ -597,6 +597,7 @@ public class LocalPreferences {
         boolean onlyShowActiveAccountsCheckBox = false;
         boolean suppressNoRelatedAccountsCheckBox = false;
         boolean suppressExcludedItemsCheckBox = false;
+        boolean suppressNoMatchesCheckBox = false;
 
         boolean includeUUIDCheckBox = false;
         boolean includeUIDHashCheckBox = true;

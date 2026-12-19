@@ -124,6 +124,8 @@
                                           text="Suppress &quot;no related accounts&quot; and &quot;Checking PlayerID&quot; lines"/>
                                 <CheckBox fx:id="suppressExcludedItemsCheckBox"
                                           text="Suppress excluded-item skip lines"/>
+                                <CheckBox fx:id="suppressNoMatchesCheckBox"
+                                          text="Suppress &quot;(no matches)&quot; lines"/>
                                 <CheckBox fx:id="catchFirstLayerSmurfsOnlyCheckBox"
                                           text="Limit to First Layer Accounts (See Tooltip)">
                                     <tooltip>
@@ -352,7 +354,7 @@
                     <TextField fx:id="bulkSmurfLookupWorkerCountTextField" prefWidth="50"/>
                 </HBox>
                 <Label wrapText="true" style="-fx-opacity: 0.75;"
-                       text="Advanced setting, the default of 3 is recommended. Sets how many users Check Temporary Bans and Run Smurf Management check at the same time. All workers share the client's API request budget (requests per minute) with the other tabs, so more workers do not exceed it: they only keep requests going while the budget allows."/>
+                       text="Advanced setting, the default of 10 is recommended (1 to 10). Sets how many users Check Temporary Bans, Run Smurf Management and Check For Smurf Accounts check at the same time. All workers share the client's API request budget (requests per minute) with the other tabs, so more workers do not exceed it: they only keep requests going while the budget allows."/>
             </VBox>
         </Tab>
     </TabPane>
