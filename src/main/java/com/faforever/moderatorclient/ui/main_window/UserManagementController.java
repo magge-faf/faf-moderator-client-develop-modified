@@ -624,13 +624,32 @@ public class UserManagementController implements Controller<SplitPane> {
         });
         lastGamesTab.selectedProperty().addListener((observable, wasSelected, isSelected) -> {
             if (isSelected) {
+                loadFeaturedModsOnce();
                 loadPendingLastGames();
             }
         });
+        featuredModFilterChoiceBox.setOnShowing(event -> loadFeaturedModsOnce());
         selectionLoadDelay.setOnFinished(event -> loadSelectedUserDetails());
 
         featuredModFilterChoiceBox.getItems().add(null);
         featuredModFilterChoiceBox.getSelectionModel().select(0);
+    }
+
+    private boolean featuredModsRequested;
+
+    /** Fills the featured mod filter the first time Last Games is used, instead of on every start. */
+    private void loadFeaturedModsOnce() {
+        if (featuredModsRequested) {
+            return;
+        }
+        featuredModsRequested = true;
+        CompletableFuture.supplyAsync(userService::getFeaturedMods)
+                .thenAccept(featuredMods -> Platform.runLater(() -> featuredModFilterChoiceBox.getItems().addAll(featuredMods)))
+                .exceptionally(throwable -> {
+                    log.warn("Failed to load featured mods for the Last Games filter", throwable);
+                    Platform.runLater(() -> featuredModsRequested = false);
+                    return null;
+                });
     }
 
     private void startupSyncBans() {
@@ -685,8 +704,13 @@ public class UserManagementController implements Controller<SplitPane> {
         newBanButton.setDisable(selectedUsers == null || selectedUsers.isEmpty());
         compareUidsButton.setDisable(selectedUsers == null || selectedUsers.size() < 2);
 
-        if (selectedUsers == null || selectedUsers.isEmpty()) {
-            lastSelectedUserId = null;
+        PlayerFX first = selectedUsers == null || selectedUsers.isEmpty() ? null : selectedUsers.getFirst();
+        if (first == null || !first.getId().equals(lastSelectedUserId)) {
+            // The shown details belong to another account now: clear them and drop pending results right away,
+            // so no detail action works on the previous account while the next one loads.
+            clearUserDetails();
+        }
+        if (first == null) {
             selectionLoadDelay.stop();
             return;
         }
@@ -696,24 +720,16 @@ public class UserManagementController implements Controller<SplitPane> {
         selectionLoadDelay.playFromStart();
     }
 
-    private void loadSelectedUserDetails() {
-        ObservableList<PlayerFX> selectedUsers = userSearchTableView.getSelectionModel().getSelectedItems();
-        if (selectedUsers == null || selectedUsers.isEmpty()) {
-            return;
-        }
+    private void clearUserDetails() {
+        lastSelectedUserId = null;
+        selectionGeneration++;
+        lastGamesRequest++;
+        lastGamesPendingFor = null;
+        userLastGamesTable.getItems().clear();
+        clearDetailLists();
+    }
 
-        PlayerFX user = selectedUsers.getFirst();
-        if (lastSelectedUserId != null && lastSelectedUserId.equals(user.getId())) {
-            return; // Skip reload if the same user selected again
-        }
-        if (selectedUsers.size() == 1 && leanPlayerIds.remove(user.getId())) {
-            loadFullPlayerForSelection(user);
-            return;
-        }
-        lastSelectedUserId = user.getId();
-        long generation = ++selectionGeneration;
-
-        // Clear data
+    private void clearDetailLists() {
         nameRecords.clear();
         userNameHistoryTableView.getSortOrder().clear();
         bans.clear();
@@ -727,6 +743,35 @@ public class UserManagementController implements Controller<SplitPane> {
         userAvatarsTableView.getSortOrder().clear();
         userGroups.clear();
         userGroupsTableView.getSortOrder().clear();
+        groupPermissions.clear();
+        userNameHistoryTableView.setPlaceholder(null);
+    }
+
+    private void loadSelectedUserDetails() {
+        ObservableList<PlayerFX> selectedUsers = userSearchTableView.getSelectionModel().getSelectedItems();
+        if (selectedUsers == null || selectedUsers.isEmpty()) {
+            return;
+        }
+
+        PlayerFX user = selectedUsers.getFirst();
+        if (lastSelectedUserId != null && lastSelectedUserId.equals(user.getId())) {
+            return; // Skip reload if the same user selected again
+        }
+        boolean showLeanAfterFailure = leanLoadFailed.remove(user.getId());
+        if (selectedUsers.size() == 1 && leanPlayerIds.contains(user.getId()) && !showLeanAfterFailure) {
+            if (leanLoadsInFlight.add(user.getId())) {
+                loadFullPlayerForSelection(user);
+            }
+            return;
+        }
+        lastSelectedUserId = user.getId();
+        long generation = ++selectionGeneration;
+
+        clearDetailLists();
+        if (showLeanAfterFailure) {
+            userNameHistoryTableView.setPlaceholder(new Label(
+                    "Could not load the full account (name history, avatars). Select the row again to retry."));
+        }
 
         // Already part of the loaded account, no request needed
         nameRecords.addAll(user.getNames());
@@ -734,10 +779,11 @@ public class UserManagementController implements Controller<SplitPane> {
         avatarAssignments.addAll(user.getAvatarAssignments());
 
         String userId = user.getId();
+        long notesVersion = ViewHelper.userNotesVersion(userId);
         CompletableFuture.supplyAsync(() -> userService.getUserNotes(userId))
                 .thenAccept(notes -> Platform.runLater(() -> {
-                    ViewHelper.cacheUserNotes(userId, notes);
                     if (generation == selectionGeneration) {
+                        ViewHelper.cacheUserNotes(userId, notes, notesVersion);
                         userNotes.addAll(notes);
                     }
                 }))
@@ -1036,6 +1082,8 @@ public class UserManagementController implements Controller<SplitPane> {
 
                 userNotes.remove(selectedUserNote);
                 userNoteTableView.getItems().remove(selectedUserNote);
+                ViewHelper.invalidateUserNotes(selectedUserNote.getPlayer() != null
+                        ? selectedUserNote.getPlayer().getId() : null);
             } catch (Exception e) {
                 log.debug("Failed to delete the note: {}", e.getMessage());
             }
@@ -1053,6 +1101,9 @@ public class UserManagementController implements Controller<SplitPane> {
         userNoteDialog.setTitle(isNew ? "Add new player note" : "Edit player note");
         userNoteDialog.setScene(new Scene(userNoteController.getRoot()));
         userNoteDialog.showAndWait();
+        if (userNoteFX.getPlayer() != null) {
+            ViewHelper.invalidateUserNotes(userNoteFX.getPlayer().getId());
+        }
     }
 
     public boolean showConfirmationDialog(String message) {
@@ -1216,6 +1267,8 @@ public class UserManagementController implements Controller<SplitPane> {
     private void clearUserSearchResults() {
         users.clear();
         leanPlayerIds.clear();
+        leanLoadsInFlight.clear();
+        leanLoadFailed.clear();
         userSearchTableView.getSortOrder().clear();
         userSearchTableView.getSelectionModel().clearSelection();
         searchHighlightTerm.set(null);
@@ -1270,6 +1323,9 @@ public class UserManagementController implements Controller<SplitPane> {
         timeline.setCycleCount(Timeline.INDEFINITE);
         timeline.play();
 
+        // The shared games replace the table; drop any Last Games result still on its way.
+        lastGamesRequest++;
+        lastGamesPendingFor = null;
         userLastGamesTable.getItems().clear();
 
         String finalPlayerID = playerID1;
@@ -1763,6 +1819,10 @@ public class UserManagementController implements Controller<SplitPane> {
 
     /** Ids of user-table rows added by Smurf Village with the lean lookup data; loaded in full on selection. */
     private final Set<String> leanPlayerIds = ConcurrentHashMap.newKeySet();
+    /** Lean rows whose full account is being fetched. FX thread only. */
+    private final Set<String> leanLoadsInFlight = new HashSet<>();
+    /** Lean rows whose full fetch just failed; shown once as they are, then retried on the next selection. */
+    private final Set<String> leanLoadFailed = new HashSet<>();
 
     void setStatusWorking() {
         statusLabelSmurfVillageLookup.setStyle("-fx-background-color: orange; -fx-text-fill: black; -fx-background-radius: 1;");
@@ -1798,16 +1858,23 @@ public class UserManagementController implements Controller<SplitPane> {
         String playerId = leanPlayer.getId();
         CompletableFuture.supplyAsync(() -> userService.findUsersByAttribute("id", playerId))
                 .whenComplete((found, throwable) -> Platform.runLater(() -> {
+                    leanLoadsInFlight.remove(playerId);
+                    int index = users.indexOf(leanPlayer);
                     if (throwable != null || found == null || found.isEmpty()) {
                         log.warn("Could not load full account {} for the user tab", playerId, throwable);
-                        lastSelectedUserId = null;
-                        onSelectedUser();
+                        // Show what the row has, marked incomplete; the row stays lean, so selecting it again
+                        // retries. No automatic retry.
+                        ObservableList<PlayerFX> selected = userSearchTableView.getSelectionModel().getSelectedItems();
+                        if (index >= 0 && selected.size() == 1 && selected.getFirst() == leanPlayer) {
+                            leanLoadFailed.add(playerId);
+                            loadSelectedUserDetails();
+                        }
                         return;
                     }
-                    int index = users.indexOf(leanPlayer);
                     if (index < 0) {
                         return;
                     }
+                    leanPlayerIds.remove(playerId);
                     boolean wasSelected = userSearchTableView.getSelectionModel().getSelectedItems().contains(leanPlayer);
                     PlayerFX fullPlayer = found.getFirst();
                     if (wasSelected) {

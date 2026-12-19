@@ -98,6 +98,8 @@ public class ViewHelper {
     private static SmurfManagementController smurfManagementController;
 
     private static final java.util.Map<String, List<UserNoteFX>> noteCache = new ConcurrentHashMap<>();
+    /** Bumped when a user's notes change, so a load that started before the change cannot cache old notes. */
+    private static final java.util.Map<String, Long> noteVersions = new ConcurrentHashMap<>();
     private static final Set<String> noteLoadingInFlight = ConcurrentHashMap.newKeySet();
 
     /**
@@ -606,11 +608,37 @@ public class ViewHelper {
         };
     }
 
-    /** Stores freshly loaded notes so the name tooltip can show them without another request. */
-    public static void cacheUserNotes(String userId, List<UserNoteFX> notes) {
-        if (userId != null && notes != null) {
+    /** Take this before loading a user's notes and pass it to {@link #cacheUserNotes}. */
+    public static long userNotesVersion(String userId) {
+        return noteVersions.getOrDefault(userId, 0L);
+    }
+
+    /**
+     * Stores freshly loaded notes so the name tooltip and menu can show them without another request, unless the
+     * notes changed after the load started ({@code versionAtLoad} is then outdated).
+     */
+    public static void cacheUserNotes(String userId, List<UserNoteFX> notes, long versionAtLoad) {
+        if (userId != null && notes != null && userNotesVersion(userId) == versionAtLoad) {
             noteCache.put(userId, notes);
         }
+    }
+
+    /** Call after adding, editing or deleting a note of {@code userId}. */
+    public static void invalidateUserNotes(String userId) {
+        if (userId == null) {
+            return;
+        }
+        noteVersions.merge(userId, 1L, Long::sum);
+        noteCache.remove(userId);
+    }
+
+    private static CompletableFuture<List<UserNoteFX>> loadUserNotes(String userId, UserService userService) {
+        long version = userNotesVersion(userId);
+        return CompletableFuture.supplyAsync(() -> userService.getUserNotes(userId))
+                .thenApply(notes -> {
+                    cacheUserNotes(userId, notes, version);
+                    return notes;
+                });
     }
 
     private static <T> void installNoteTooltipAndMenu(
@@ -648,9 +676,8 @@ public class ViewHelper {
             tooltip.setText("Loading notes…");
             ids.stream()
                     .filter(id -> !noteCache.containsKey(id) && noteLoadingInFlight.add(id))
-                    .forEach(id -> CompletableFuture.supplyAsync(() -> userService.getUserNotes(id))
+                    .forEach(id -> loadUserNotes(id, userService)
                             .thenAccept(notes -> Platform.runLater(() -> {
-                                noteCache.put(id, notes);
                                 noteLoadingInFlight.remove(id);
                                 List<PlayerFX> current = playersSupplier.get();
                                 if (current != null && current.stream().anyMatch(p -> id.equals(p != null ? p.getId() : null))) {
@@ -686,19 +713,33 @@ public class ViewHelper {
 
                 List<PlayerFX> players = playersSupplier.get();
                 List<MenuItem> noteItems = new ArrayList<>();
+                buildNoteMenuSection(noteItems, players, userService, uiService, null);
 
-                if (players != null && !players.isEmpty()) {
-                    noteItems.add(new SeparatorMenuItem());
-                    if (players.size() == 1) {
-                        buildNoteMenuItems(noteItems, players.get(0), userService, uiService);
-                    } else {
-                        for (PlayerFX player : players) {
-                            if (player == null) continue;
-                            Menu playerMenu = new Menu(player.getLogin() != null ? player.getLogin() : "?");
-                            buildNoteMenuItems(playerMenu.getItems(), player, userService, uiService);
-                            noteItems.add(playerMenu);
-                        }
-                    }
+                // The menu lists existing notes from the cache; load the missing ones and fill them in.
+                List<String> missingIds = players == null ? List.of() : players.stream()
+                        .filter(p -> p != null && p.getId() != null && !noteCache.containsKey(p.getId()))
+                        .map(PlayerFX::getId)
+                        .distinct()
+                        .toList();
+                if (!missingIds.isEmpty()) {
+                    noteItems.add(disabledMenuItem("Loading notes…"));
+                    CompletableFuture.allOf(missingIds.stream()
+                                    .map(id -> loadUserNotes(id, userService))
+                                    .toArray(CompletableFuture[]::new))
+                            .whenComplete((ignored, failure) -> Platform.runLater(() -> {
+                                if (failure != null) {
+                                    log.warn("Failed to load notes for the context menu", failure);
+                                }
+                                if (!tableMenu.isShowing() || !tableMenu.getItems().containsAll(noteItems)) {
+                                    return;
+                                }
+                                int index = tableMenu.getItems().indexOf(noteItems.getFirst());
+                                tableMenu.getItems().removeAll(noteItems);
+                                noteItems.clear();
+                                buildNoteMenuSection(noteItems, players, userService, uiService,
+                                        failure != null ? "Failed to load notes" : null);
+                                tableMenu.getItems().addAll(Math.max(0, index), noteItems);
+                            }));
                 }
 
                 if (!noteItems.isEmpty()) {
@@ -715,6 +756,34 @@ public class ViewHelper {
                 tableMenu.show(cell, event.getScreenX(), event.getScreenY());
             });
         }
+    }
+
+    private static void buildNoteMenuSection(List<MenuItem> noteItems, @Nullable List<PlayerFX> players,
+                                             UserService userService, UiService uiService,
+                                             @Nullable String statusText) {
+        if (players == null || players.isEmpty()) {
+            return;
+        }
+        noteItems.add(new SeparatorMenuItem());
+        if (players.size() == 1) {
+            buildNoteMenuItems(noteItems, players.get(0), userService, uiService);
+        } else {
+            for (PlayerFX player : players) {
+                if (player == null) continue;
+                Menu playerMenu = new Menu(player.getLogin() != null ? player.getLogin() : "?");
+                buildNoteMenuItems(playerMenu.getItems(), player, userService, uiService);
+                noteItems.add(playerMenu);
+            }
+        }
+        if (statusText != null) {
+            noteItems.add(disabledMenuItem(statusText));
+        }
+    }
+
+    private static MenuItem disabledMenuItem(String text) {
+        MenuItem item = new MenuItem(text);
+        item.setDisable(true);
+        return item;
     }
 
     private static String buildMultiPlayerNoteText(List<PlayerFX> players) {
@@ -774,7 +843,7 @@ public class ViewHelper {
             UserNoteFX newNote = new UserNoteFX();
             newNote.setPlayer(player);
             controller.setUserNoteFX(newNote);
-            controller.addPostedListener(posted -> noteCache.remove(player.getId()));
+            controller.addPostedListener(posted -> invalidateUserNotes(player.getId()));
         } else {
             controller.setUserNoteFX(note);
         }
@@ -782,7 +851,7 @@ public class ViewHelper {
         stage.setTitle(note == null ? "Add note" : "Edit note");
         stage.setScene(new Scene(controller.getRoot()));
         stage.showAndWait();
-        noteCache.remove(player.getId());
+        invalidateUserNotes(player.getId());
     }
 
     private static void deleteNote(UserNoteFX note, PlayerFX player, UserService userService) {
@@ -793,7 +862,7 @@ public class ViewHelper {
         confirm.showAndWait().ifPresent(result -> {
             if (result == ButtonType.OK) {
                 CompletableFuture.runAsync(() -> userService.deleteUserNote(note.getId()))
-                        .thenRun(() -> Platform.runLater(() -> noteCache.remove(player.getId())))
+                        .thenRun(() -> Platform.runLater(() -> invalidateUserNotes(player.getId())))
                         .exceptionally(e -> {
                             log.warn("Failed to delete note {}", note.getId(), e);
                             return null;
