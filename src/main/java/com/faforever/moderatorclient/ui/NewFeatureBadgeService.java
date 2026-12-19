@@ -50,6 +50,17 @@ public class NewFeatureBadgeService {
     }
 
     static final List<Feature> FEATURES = List.of(
+            new Feature("smurf-check-recent-workers",
+                    "Check For Smurf Accounts checks several accounts at once with the bulk lookup workers"
+                            + " (default 10, set in the user tab's Settings) and loads only recently active"
+                            + " accounts, so it starts and finishes sooner. Stop ends it right away.",
+                    List.of("userManagementTab"),
+                    List.of("checkRecentAccountsForSmurfsButton", "userSettingsTab")),
+            new Feature("smurf-suppress-no-matches",
+                    "Expert setting: Suppress \"(no matches)\" lines hides values that lead to no other account,"
+                            + " so the Smurf Village log only shows what matched.",
+                    List.of("userManagementTab"),
+                    List.of("suppressNoMatchesCheckBox")),
             new Feature("replay-from-log-line",
                     "Double-click a line, or right-click it, to start the replay shortly before that moment,"
                             + " watching from that player's view. 'Pause earlier by (s)' in Settings sets how early.",
