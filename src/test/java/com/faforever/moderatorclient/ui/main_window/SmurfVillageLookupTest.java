@@ -149,6 +149,21 @@ class SmurfVillageLookupTest {
     }
 
     @Test
+    void suppressNoMatchesListsOnlyTheValuesThatLeadToAnotherAccount() {
+        PlayerFX current = player("1", null, "h1", "h2");
+        PlayerFX related = player("2", null, "h1");
+        when(userService.findUsersForSmurfLookup(anyString(), anyCollection(), anyInt()))
+                .thenReturn(List.of(current, related));
+        lookup.configure(hashAndIp(10, false, true), 1);
+
+        lookup.lookup("1", current);
+
+        String log = view.log();
+        assertThat(log, containsString("[hash]  h1"));
+        assertThat(log.contains("h2"), is(false));
+    }
+
+    @Test
     void valuesOfALookupThatFailedStayAvailableForTheNextAccount() {
         when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt()))
                 .thenThrow(new ResourceAccessException("connection reset"))

@@ -531,8 +531,17 @@ final class SmurfVillageLookup {
         }
 
         boolean showMatchedValues = toProcess.size() > 1;
-        reportAccounts(SmurfVillageMatching.lookupHeader(displayName, toProcess),
-                SmurfVillageMatching.otherAccounts(users, idOf(currentPlayer)), currentPlayer, relatedAccounts,
+        List<PlayerFX> otherAccounts = SmurfVillageMatching.otherAccounts(users, idOf(currentPlayer));
+        Set<String> headerValues = toProcess;
+        if (currentSettings.suppressNoMatches() && showMatchedValues) {
+            // Only the values that lead to another account; the rest would be "(no matches)" lines.
+            headerValues = new LinkedHashSet<>();
+            for (PlayerFX user : otherAccounts) {
+                headerValues.addAll(SmurfVillageMatching.matchingValues(user, attribute, toProcess));
+            }
+        }
+        reportAccounts(SmurfVillageMatching.lookupHeader(displayName, headerValues),
+                otherAccounts, currentPlayer, relatedAccounts,
                 user -> {
                     if (!showMatchedValues) return null;
                     List<String> matchedValues = SmurfVillageMatching.matchingValues(user, attribute, toProcess);
