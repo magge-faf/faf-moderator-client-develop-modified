@@ -194,11 +194,35 @@ class SmurfVillageLookupTest {
     }
 
     @Test
-    void stopEndsTheAccountLoopOnce() {
-        assertThat(lookup.mayContinueWithNextAccount(), is(true));
-        lookup.stop();
-        assertThat(lookup.mayContinueWithNextAccount(), is(false));
-        assertThat(lookup.mayContinueWithNextAccount(), is(true));
+    void stopDuringABulkRunSendsNothingMoreAndSaysSoOnce() throws InterruptedException {
+        java.util.Map<String, PlayerFX> accounts = new java.util.LinkedHashMap<>();
+        for (int i = 1; i <= 5; i++) {
+            accounts.put(String.valueOf(i), player(String.valueOf(i), "198.51.100." + i, HASH + i));
+        }
+        when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt())).thenAnswer(invocation -> {
+            lookup.stop();
+            return List.of();
+        });
+        lookup.configure(hashAndIp(10, false), 1);
+        lookup.clearStopRequest();
+
+        SmurfVillageLookup.BulkResult result = lookup.runBulk(accounts, false, new AtomicInteger(),
+                progress -> {}, () -> false, checked -> {});
+
+        assertThat(result.cancelled(), is(true));
+        verify(userService, times(1)).findUsersForSmurfLookupAnyOf(anyMap(), anyInt());
+        String log = view.log();
+        assertThat(log.indexOf("[cancelled]"), is(log.lastIndexOf("[cancelled]")));
+        assertThat(log, containsString("[cancelled]"));
+    }
+
+    @Test
+    void pauseAndResumeAreLoggedOnceRightAway() {
+        lookup.togglePause();
+        lookup.togglePause();
+
+        assertThat(view.log(), containsString("[paused]"));
+        assertThat(view.log(), containsString("[resumed]"));
     }
 
     private static final class RecordingView implements SmurfVillageLookup.View {

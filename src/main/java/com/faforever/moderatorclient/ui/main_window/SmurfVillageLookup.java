@@ -98,9 +98,10 @@ final class SmurfVillageLookup {
     private final Object pauseLock = new Object();
     private final Object thresholdPromptLock = new Object();
     private volatile boolean paused;
-    private volatile boolean stopped;
     private volatile boolean cancelRequested;
     private volatile boolean thresholdPromptOpen;
+    /** The "[cancelled]" notice was shown for the current run; parallel workers do not each repeat it. */
+    private final java.util.concurrent.atomic.AtomicBoolean cancelNoticeShown = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile SmurfLookupSettings settings = SmurfLookupSettings.defaults();
     private volatile int workerCount = 1;
 
@@ -138,24 +139,29 @@ final class SmurfVillageLookup {
     /** Clears a previous stop or cancel before a new run starts. */
     void clearStopRequest() {
         cancelRequested = false;
-        stopped = false;
+        cancelNoticeShown.set(false);
     }
 
     /** @return whether the lookup is paused now */
     boolean togglePause() {
+        boolean nowPaused;
         synchronized (pauseLock) {
             paused = !paused;
+            nowPaused = paused;
             if (!paused) {
                 pauseLock.notifyAll();
             }
-            return paused;
         }
+        // Straight to the log, once: a worker's own log only appears when its account is done.
+        view.appendLog(nowPaused
+                ? "\n[paused] Requests already sent finish; the rest waits for Resume.\n"
+                : "\n[resumed]\n");
+        return nowPaused;
     }
 
     void stop() {
         synchronized (pauseLock) {
             paused = false;
-            stopped = true;
             cancelRequested = true;
             pauseLock.notifyAll();
         }
@@ -177,32 +183,6 @@ final class SmurfVillageLookup {
 
     boolean isCancelRequested() {
         return cancelRequested;
-    }
-
-    /**
-     * For a loop over accounts: waits while paused and tells whether to go on with the next account.
-     * A stop ends the loop once and is then cleared.
-     */
-    boolean mayContinueWithNextAccount() {
-        if (stopped) {
-            stopped = false;
-            return false;
-        }
-        synchronized (pauseLock) {
-            while (paused && !stopped) {
-                try {
-                    pauseLock.wait();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    stopped = true;
-                }
-            }
-        }
-        if (stopped) {
-            stopped = false;
-            return false;
-        }
-        return true;
     }
 
     /** Whether {@code throwable} only reports that the user stopped the lookup. */
@@ -276,7 +256,7 @@ final class SmurfVillageLookup {
                         return;
                     }
                     try {
-                        if (saveToSmurfManagement && waitUntilLookupMayContinue(false)) {
+                        if (saveToSmurfManagement && waitUntilLookupMayContinue()) {
                             PlayerFX playerFX = findFullAccount(userId);
                             if (playerFX != null) {
                                 refreshedPlayers.put(userId, playerFX);
@@ -297,9 +277,14 @@ final class SmurfVillageLookup {
                 });
             }
             executor.shutdown();
-            while (!executor.awaitTermination(1, TimeUnit.SECONDS)) {
+            while (!executor.awaitTermination(200, TimeUnit.MILLISECONDS)) {
                 if (taskCancelled.getAsBoolean()) {
                     cancelRequested = true;
+                }
+                if (cancelRequested) {
+                    // Wakes workers waiting for the API request budget or a pause, so nothing is sent after
+                    // Stop; a request already on the wire still completes.
+                    executor.shutdownNow();
                 }
             }
         } finally {
@@ -314,7 +299,7 @@ final class SmurfVillageLookup {
 
     private void lookupAccount(String playerId, PlayerFX knownPlayer) {
         if (cancelRequested) {
-            output("\n[cancelled] Process canceled before starting lookup.\n");
+            showCancelNotice();
             return;
         }
 
@@ -333,7 +318,7 @@ final class SmurfVillageLookup {
         if (knownPlayer != null && playerId.equals(knownPlayer.getId())) {
             userFoundList = List.of(knownPlayer);
         } else {
-            if (!waitUntilLookupMayContinue(false)) {
+            if (!waitUntilLookupMayContinue()) {
                 return;
             }
             userFoundList = userService.findUsersForSmurfLookup("id", List.of(playerId), Integer.MAX_VALUE);
@@ -363,7 +348,7 @@ final class SmurfVillageLookup {
         Set<SmurfLookupAttribute> completedAttributes = EnumSet.noneOf(SmurfLookupAttribute.class);
         try {
             if (cancelRequested) {
-                output("\n[cancelled] Process canceled during attribute scanning.\n");
+                showCancelNotice();
                 return;
             }
             lookupAttributes(valuesByAttribute, relatedAccounts, currentPlayer, excludedItems, completedAttributes);
@@ -379,7 +364,7 @@ final class SmurfVillageLookup {
         }
 
         if (cancelRequested) {
-            output("\n[cancelled] Process canceled before recursion.\n");
+            showCancelNotice();
             return;
         }
 
@@ -396,7 +381,7 @@ final class SmurfVillageLookup {
 
         for (Map.Entry<String, PlayerFX> related : relatedAccounts.entrySet()) {
             if (cancelRequested) {
-                output("\n[cancelled] Process canceled during recursive lookup.\n");
+                showCancelNotice();
                 return;
             }
             lookupAccount(related.getKey(), related.getValue());
@@ -449,7 +434,7 @@ final class SmurfVillageLookup {
 
         int valueCount = valuesByAttribute.values().stream().mapToInt(Set::size).sum();
         view.showProcessingItem(valuesByAttribute.size() + " attributes: [" + valueCount + " value(s)]");
-        if (!waitUntilLookupMayContinue(true)) {
+        if (!waitUntilLookupMayContinue()) {
             return;
         }
 
@@ -502,7 +487,7 @@ final class SmurfVillageLookup {
         if (toProcess.isEmpty() || cancelRequested) return;
 
         view.showProcessingItem(attribute.type() + ": [" + toProcess.size() + " value(s)]");
-        if (!waitUntilLookupMayContinue(true)) {
+        if (!waitUntilLookupMayContinue()) {
             return;
         }
 
@@ -566,7 +551,7 @@ final class SmurfVillageLookup {
         String displayName = attribute.displayName();
 
         view.showProcessingItem(displayName + ": [" + value + "]");
-        if (!waitUntilLookupMayContinue(false)) {
+        if (!waitUntilLookupMayContinue()) {
             return;
         }
 
@@ -695,13 +680,10 @@ final class SmurfVillageLookup {
     // --- pause and threshold prompt gate -----------------------------------------------------------------
 
     /** Waits while the lookup is paused or another worker's threshold prompt is open; false once cancelled. */
-    private boolean waitUntilLookupMayContinue(boolean logManualPause) {
+    private boolean waitUntilLookupMayContinue() {
         try {
             synchronized (pauseLock) {
                 while (paused) {
-                    if (logManualPause) {
-                        output("\n[paused] Waiting for resume.\n");
-                    }
                     pauseLock.wait();
                 }
             }
@@ -762,6 +744,13 @@ final class SmurfVillageLookup {
 
     // --- log output --------------------------------------------------------------------------------------
 
+    /** Shows that the run was cancelled, once per run and right away rather than in a worker's buffered log. */
+    private void showCancelNotice() {
+        if (cancelNoticeShown.compareAndSet(false, true)) {
+            view.appendLog("\n[cancelled] Lookup stopped; nothing more is sent.\n");
+        }
+    }
+
     private void output(String text) {
         StringBuilder buffer = logBuffer.get();
         if (buffer != null) {
@@ -783,7 +772,11 @@ final class SmurfVillageLookup {
         try {
             lookupAction.run();
         } catch (RuntimeException e) {
-            log.error("Error while capturing lookup output", e);
+            if (isUserCancellation(e)) {
+                showCancelNotice();
+            } else {
+                log.error("Error while capturing lookup output", e);
+            }
         } finally {
             logBuffer.remove();
         }
