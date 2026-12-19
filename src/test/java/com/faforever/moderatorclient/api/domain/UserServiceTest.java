@@ -110,6 +110,35 @@ class UserServiceTest {
         assertEquals("4000", games.getLast().getId());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void smurfLookupQueriesAllAttributesInOneRequestWithLeanIncludes() {
+        UserService lookupService = new UserService(api, mock(com.faforever.moderatorclient.mapstruct.PlayerMapper.class),
+                null, null, null, null);
+        java.util.Map<String, java.util.Collection<String>> valuesByAttribute = new java.util.LinkedHashMap<>();
+        valuesByAttribute.put("uniqueIdAssignments.uniqueId.hash", List.of("h1", "h2"));
+        valuesByAttribute.put("recentIpAddress", List.of("1.2.3.4"));
+
+        lookupService.findUsersForSmurfLookupAnyOf(valuesByAttribute, 12);
+
+        var route = org.mockito.ArgumentCaptor.forClass(com.faforever.commons.api.elide.ElideNavigatorOnCollection.class);
+        verify(api).getMany(eq(com.faforever.commons.api.dto.Player.class), route.capture(), eq(12), eq(Collections.emptyMap()));
+        verifyNoMoreInteractions(api);
+        String url = java.net.URLDecoder.decode(route.getValue().build(), java.nio.charset.StandardCharsets.UTF_8);
+        org.junit.jupiter.api.Assertions.assertTrue(
+                url.contains("uniqueIdAssignments.uniqueId.hash=in=(\"h1\",\"h2\"),recentIpAddress==\"1.2.3.4\""), url);
+        org.junit.jupiter.api.Assertions.assertTrue(
+                url.contains("include=uniqueIdAssignments,uniqueIdAssignments.uniqueId,accountLinks,bans"), url);
+        org.junit.jupiter.api.Assertions.assertFalse(url.contains("names"), url);
+        org.junit.jupiter.api.Assertions.assertFalse(url.contains("bans.author"), url);
+    }
+
+    @Test
+    void smurfLookupWithoutValuesSendsNoRequest() {
+        assertEquals(List.of(), service.findUsersForSmurfLookupAnyOf(java.util.Map.of("recentIpAddress", List.of()), 10));
+        verifyNoMoreInteractions(api);
+    }
+
     private static GamePlayerStats game(String id) {
         GamePlayerStats stats = new GamePlayerStats();
         stats.setId(id);
