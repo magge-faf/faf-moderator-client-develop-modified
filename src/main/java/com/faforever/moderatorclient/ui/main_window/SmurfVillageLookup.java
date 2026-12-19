@@ -1,5 +1,6 @@
 package com.faforever.moderatorclient.ui.main_window;
 
+import com.faforever.moderatorclient.api.FafApiCommunicationService;
 import com.faforever.moderatorclient.api.domain.UserService;
 import com.faforever.moderatorclient.config.ApplicationPaths;
 import com.faforever.moderatorclient.ui.ViewHelper;
@@ -17,7 +18,6 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -90,7 +90,15 @@ final class SmurfVillageLookup {
     private final File autoContinueThresholdFile;
 
     private final Set<String> checkedAccounts = ConcurrentHashMap.newKeySet();
-    private final Map<SmurfLookupAttribute, Set<String>> checkedValues = new EnumMap<>(SmurfLookupAttribute.class);
+    /**
+     * Values claimed in this run, per attribute: the claim completes with true once the value was queried, and
+     * is removed and completes with false when its query failed or was cancelled, so another account can query
+     * it. A worker never waits on a claim while it holds an unsettled claim itself, so workers cannot deadlock.
+     */
+    private final Map<SmurfLookupAttribute, Map<String, CompletableFuture<Boolean>>> valueClaims =
+            new EnumMap<>(SmurfLookupAttribute.class);
+    /** One run at a time: a second run would reset the first one's checked values and stop state. */
+    private final java.util.concurrent.atomic.AtomicBoolean runActive = new java.util.concurrent.atomic.AtomicBoolean();
     private final Set<String> autoContinueThresholdKeys = ConcurrentHashMap.newKeySet();
     /** Collects one account's log on its worker thread, so parallel lookups print whole blocks. */
     private final ThreadLocal<StringBuilder> logBuffer = new ThreadLocal<>();
@@ -98,9 +106,10 @@ final class SmurfVillageLookup {
     private final Object pauseLock = new Object();
     private final Object thresholdPromptLock = new Object();
     private volatile boolean paused;
-    private volatile boolean stopped;
     private volatile boolean cancelRequested;
     private volatile boolean thresholdPromptOpen;
+    /** The "[cancelled]" notice was shown for the current run; parallel workers do not each repeat it. */
+    private final java.util.concurrent.atomic.AtomicBoolean cancelNoticeShown = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile SmurfLookupSettings settings = SmurfLookupSettings.defaults();
     private volatile int workerCount = 1;
 
@@ -115,7 +124,7 @@ final class SmurfVillageLookup {
         this.excludedItemsFile = configurationDirectory.resolve("excluded_items.json").toFile();
         this.autoContinueThresholdFile = configurationDirectory.resolve("auto_continue_threshold_values.json").toFile();
         for (SmurfLookupAttribute attribute : SmurfLookupAttribute.values()) {
-            checkedValues.put(attribute, ConcurrentHashMap.newKeySet());
+            valueClaims.put(attribute, new ConcurrentHashMap<>());
         }
         loadAutoContinueThresholdValues();
     }
@@ -131,38 +140,66 @@ final class SmurfVillageLookup {
     /** Forgets the accounts and values checked so far and lifts a pause. */
     void reset() {
         checkedAccounts.clear();
-        checkedValues.values().forEach(Set::clear);
+        valueClaims.values().forEach(claims -> {
+            // Nothing should wait on these between runs; complete them anyway so no waiter can hang.
+            claims.values().forEach(claim -> claim.complete(false));
+            claims.clear();
+        });
         paused = false;
     }
 
-    /** Clears a previous stop or cancel before a new run starts. */
-    void clearStopRequest() {
+    /**
+     * Starts a run and clears the previous run's stop and cancel; call {@link #endRun()} when it is over.
+     *
+     * @return false if a run is still active; then nothing changes and the caller must not start
+     */
+    boolean tryBeginRun() {
+        if (!runActive.compareAndSet(false, true)) {
+            return false;
+        }
         cancelRequested = false;
-        stopped = false;
+        cancelNoticeShown.set(false);
+        return true;
+    }
+
+    void endRun() {
+        runActive.set(false);
     }
 
     /** @return whether the lookup is paused now */
     boolean togglePause() {
+        boolean nowPaused;
         synchronized (pauseLock) {
             paused = !paused;
+            nowPaused = paused;
             if (!paused) {
                 pauseLock.notifyAll();
             }
-            return paused;
         }
+        // Straight to the log, once: a worker's own log only appears when its account is done.
+        view.appendLog(nowPaused
+                ? "\n[paused] Requests already sent finish; the rest waits for Resume.\n"
+                : "\n[resumed]\n");
+        return nowPaused;
     }
 
+    /**
+     * Ends the run: workers waiting for a pause, a threshold prompt or the API request budget wake up and send
+     * nothing more. Requests already sent are not interrupted and complete.
+     */
     void stop() {
-        synchronized (pauseLock) {
-            paused = false;
-            stopped = true;
-            cancelRequested = true;
-            pauseLock.notifyAll();
+        requestStop();
+    }
+
+    /** "Cancel Process" in the threshold prompt: ends the run like {@link #stop()}. */
+    private void cancelFromPrompt() {
+        if (requestStop()) {
+            view.pauseCleared();
         }
     }
 
-    /** "Cancel Process" in the threshold prompt: ends the run and wakes workers waiting on a pause. */
-    private void cancelFromPrompt() {
+    /** @return whether the run was paused */
+    private boolean requestStop() {
         boolean wasPaused;
         synchronized (pauseLock) {
             wasPaused = paused;
@@ -170,39 +207,15 @@ final class SmurfVillageLookup {
             cancelRequested = true;
             pauseLock.notifyAll();
         }
-        if (wasPaused) {
-            view.pauseCleared();
+        synchronized (thresholdPromptLock) {
+            thresholdPromptLock.notifyAll();
         }
+        FafApiCommunicationService.wakeRequestBudgetWaiters();
+        return wasPaused;
     }
 
     boolean isCancelRequested() {
         return cancelRequested;
-    }
-
-    /**
-     * For a loop over accounts: waits while paused and tells whether to go on with the next account.
-     * A stop ends the loop once and is then cleared.
-     */
-    boolean mayContinueWithNextAccount() {
-        if (stopped) {
-            stopped = false;
-            return false;
-        }
-        synchronized (pauseLock) {
-            while (paused && !stopped) {
-                try {
-                    pauseLock.wait();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    stopped = true;
-                }
-            }
-        }
-        if (stopped) {
-            stopped = false;
-            return false;
-        }
-        return true;
     }
 
     /** Whether {@code throwable} only reports that the user stopped the lookup. */
@@ -223,10 +236,17 @@ final class SmurfVillageLookup {
      *                    fetched again; {@code null} to fetch it
      */
     void lookup(String playerId, PlayerFX knownPlayer) {
-        String lookupOutput = captureOutput(() -> lookupAccount(playerId, knownPlayer));
-        if (!lookupOutput.isEmpty()) {
-            output(lookupOutput);
-        }
+        runStoppable(() -> {
+            String lookupOutput = captureOutput(() -> lookupAccount(playerId, knownPlayer));
+            if (!lookupOutput.isEmpty()) {
+                output(lookupOutput);
+            }
+        });
+    }
+
+    /** Runs {@code action} with its API requests refused once the run is stopped, even while they wait for the budget. */
+    private void runStoppable(Runnable action) {
+        FafApiCommunicationService.runCancellable(() -> cancelRequested, action);
     }
 
     /**
@@ -241,7 +261,21 @@ final class SmurfVillageLookup {
      */
     BulkResult runBulk(Set<String> userIds, boolean saveToSmurfManagement, AtomicInteger processedCount,
                        Consumer<String> progress, BooleanSupplier taskCancelled) throws InterruptedException {
-        int total = userIds.size();
+        Map<String, PlayerFX> accounts = new LinkedHashMap<>();
+        userIds.forEach(userId -> accounts.put(userId, null));
+        return runBulk(accounts, saveToSmurfManagement, processedCount, progress, taskCancelled, ignored -> {});
+    }
+
+    /**
+     * Like {@link #runBulk(Set, boolean, AtomicInteger, Consumer, BooleanSupplier)} for accounts the caller may
+     * already hold (map values; {@code null} to fetch the account).
+     *
+     * @param onChecked called on the worker thread after each account was checked, with its map entry
+     */
+    BulkResult runBulk(Map<String, PlayerFX> accounts, boolean saveToSmurfManagement, AtomicInteger processedCount,
+                       Consumer<String> progress, BooleanSupplier taskCancelled,
+                       Consumer<Map.Entry<String, PlayerFX>> onChecked) throws InterruptedException {
+        int total = accounts.size();
         int workers = Math.max(1, Math.min(workerCount, total));
         Map<String, PlayerFX> refreshedPlayers = new ConcurrentHashMap<>();
         Object progressLock = new Object();
@@ -255,19 +289,23 @@ final class SmurfVillageLookup {
             return thread;
         });
         try {
-            for (String userId : userIds) {
+            for (Map.Entry<String, PlayerFX> account : accounts.entrySet()) {
+                String userId = account.getKey();
                 executor.execute(() -> {
                     if (taskCancelled.getAsBoolean() || cancelRequested) {
                         return;
                     }
                     try {
-                        if (saveToSmurfManagement && waitUntilLookupMayContinue(false)) {
-                            PlayerFX playerFX = findFullAccount(userId);
-                            if (playerFX != null) {
-                                refreshedPlayers.put(userId, playerFX);
+                        runStoppable(() -> {
+                            if (saveToSmurfManagement && waitUntilLookupMayContinue()) {
+                                PlayerFX playerFX = findFullAccount(userId);
+                                if (playerFX != null) {
+                                    refreshedPlayers.put(userId, playerFX);
+                                }
                             }
-                        }
-                        lookup(userId, null);
+                            lookup(userId, account.getValue());
+                        });
+                        onChecked.accept(account);
                     } catch (RuntimeException e) {
                         if (!isUserCancellation(e)) {
                             log.error("Error processing user ID {}", userId, e);
@@ -281,9 +319,11 @@ final class SmurfVillageLookup {
                 });
             }
             executor.shutdown();
-            while (!executor.awaitTermination(1, TimeUnit.SECONDS)) {
-                if (taskCancelled.getAsBoolean()) {
-                    cancelRequested = true;
+            while (!executor.awaitTermination(200, TimeUnit.MILLISECONDS)) {
+                if (taskCancelled.getAsBoolean() && !cancelRequested) {
+                    // Workers are not interrupted: queued ones return at once, waiting ones wake and send
+                    // nothing, and a request already on the wire still completes.
+                    requestStop();
                 }
             }
         } finally {
@@ -298,7 +338,7 @@ final class SmurfVillageLookup {
 
     private void lookupAccount(String playerId, PlayerFX knownPlayer) {
         if (cancelRequested) {
-            output("\n[cancelled] Process canceled before starting lookup.\n");
+            showCancelNotice();
             return;
         }
 
@@ -317,7 +357,8 @@ final class SmurfVillageLookup {
         if (knownPlayer != null && playerId.equals(knownPlayer.getId())) {
             userFoundList = List.of(knownPlayer);
         } else {
-            if (!waitUntilLookupMayContinue(false)) {
+            if (!waitUntilLookupMayContinue()) {
+                showCancelNotice();
                 return;
             }
             userFoundList = userService.findUsersForSmurfLookup("id", List.of(playerId), Integer.MAX_VALUE);
@@ -327,16 +368,15 @@ final class SmurfVillageLookup {
         // Load excluded items once for the entire attribute scan
         List<Map<String, Object>> excludedItems = loadExcludedItems();
 
-        Map<SmurfLookupAttribute, Set<String>> valuesByAttribute = new EnumMap<>(SmurfLookupAttribute.class);
+        Map<SmurfLookupAttribute, Set<String>> candidates = new EnumMap<>(SmurfLookupAttribute.class);
         for (SmurfLookupAttribute attribute : SmurfLookupAttribute.values()) {
             if (!attribute.isEnabled(currentSettings)) {
                 continue;
             }
-            Set<String> values = new HashSet<>();
+            Set<String> values = new LinkedHashSet<>();
             userFoundList.forEach(user -> values.addAll(attribute.values(user)));
-            Set<String> toProcess = filterLookupValues(values, attribute, excludedItems);
-            if (!toProcess.isEmpty()) {
-                valuesByAttribute.put(attribute, toProcess);
+            if (!values.isEmpty()) {
+                candidates.put(attribute, values);
             }
         }
 
@@ -344,26 +384,15 @@ final class SmurfVillageLookup {
         // so the recursive check below does not fetch them again.
         Map<String, PlayerFX> relatedAccounts = new LinkedHashMap<>();
 
-        Set<SmurfLookupAttribute> completedAttributes = EnumSet.noneOf(SmurfLookupAttribute.class);
-        try {
-            if (cancelRequested) {
-                output("\n[cancelled] Process canceled during attribute scanning.\n");
-                return;
-            }
-            lookupAttributes(valuesByAttribute, relatedAccounts, currentPlayer, excludedItems, completedAttributes);
-        } finally {
-            // Values are claimed before they are queried so parallel workers do not query them twice. Hand back
-            // the ones of attributes that were not completed (failure, cancel), so a later account can still
-            // query them.
-            valuesByAttribute.forEach((attribute, values) -> {
-                if (!completedAttributes.contains(attribute)) {
-                    checkedValues.get(attribute).removeAll(values);
-                }
-            });
+        // Values another worker was querying are taken over if that query fails, so none is lost.
+        Map<SmurfLookupAttribute, Set<String>> pendingElsewhere =
+                lookupUnclaimedValues(candidates, relatedAccounts, currentPlayer, excludedItems);
+        while (!pendingElsewhere.isEmpty() && !cancelRequested && awaitClaims(pendingElsewhere)) {
+            pendingElsewhere = lookupUnclaimedValues(pendingElsewhere, relatedAccounts, currentPlayer, excludedItems);
         }
 
         if (cancelRequested) {
-            output("\n[cancelled] Process canceled before recursion.\n");
+            showCancelNotice();
             return;
         }
 
@@ -380,22 +409,104 @@ final class SmurfVillageLookup {
 
         for (Map.Entry<String, PlayerFX> related : relatedAccounts.entrySet()) {
             if (cancelRequested) {
-                output("\n[cancelled] Process canceled during recursive lookup.\n");
+                showCancelNotice();
                 return;
             }
             lookupAccount(related.getKey(), related.getValue());
         }
     }
 
-    /** Drops values already checked in this run and values on the exclusion list (logging the excluded ones). */
+    /**
+     * Claims and queries the {@code candidates} no other account has claimed yet, then settles those claims.
+     *
+     * @return the candidates another account is querying right now; wait for them with {@link #awaitClaims}
+     */
+    private Map<SmurfLookupAttribute, Set<String>> lookupUnclaimedValues(
+            Map<SmurfLookupAttribute, Set<String>> candidates, Map<String, PlayerFX> relatedAccounts,
+            PlayerFX currentPlayer, List<Map<String, Object>> excludedItems) {
+        Map<SmurfLookupAttribute, Set<String>> valuesByAttribute = new EnumMap<>(SmurfLookupAttribute.class);
+        Map<SmurfLookupAttribute, Set<String>> pendingElsewhere = new EnumMap<>(SmurfLookupAttribute.class);
+        Set<SmurfLookupAttribute> completedAttributes = EnumSet.noneOf(SmurfLookupAttribute.class);
+        try {
+            candidates.forEach((attribute, values) -> {
+                Set<String> pending = new LinkedHashSet<>();
+                Set<String> toProcess = filterLookupValues(values, attribute, excludedItems, pending);
+                if (!toProcess.isEmpty()) {
+                    valuesByAttribute.put(attribute, toProcess);
+                }
+                if (!pending.isEmpty()) {
+                    pendingElsewhere.put(attribute, pending);
+                }
+            });
+            if (!cancelRequested) {
+                lookupAttributes(valuesByAttribute, relatedAccounts, currentPlayer, excludedItems, completedAttributes);
+            }
+        } finally {
+            // Settle every claim taken above before this worker waits on anyone else's.
+            valuesByAttribute.forEach((attribute, values) ->
+                    settleClaims(attribute, values, completedAttributes.contains(attribute)));
+        }
+        return pendingElsewhere;
+    }
+
+    /** Completes this worker's claims: kept when queried, handed back when the query failed or was cancelled. */
+    private void settleClaims(SmurfLookupAttribute attribute, Set<String> values, boolean queried) {
+        Map<String, CompletableFuture<Boolean>> claims = valueClaims.get(attribute);
+        for (String value : values) {
+            CompletableFuture<Boolean> claim = claims.get(value);
+            if (claim == null) continue;
+            if (!queried) {
+                claims.remove(value, claim);
+            }
+            claim.complete(queried);
+        }
+    }
+
+    /** Waits until other accounts' claims on {@code values} are settled; false if interrupted. */
+    private boolean awaitClaims(Map<SmurfLookupAttribute, Set<String>> values) {
+        try {
+            for (Map.Entry<SmurfLookupAttribute, Set<String>> entry : values.entrySet()) {
+                Map<String, CompletableFuture<Boolean>> claims = valueClaims.get(entry.getKey());
+                for (String value : entry.getValue()) {
+                    CompletableFuture<Boolean> claim = claims.get(value);
+                    if (claim != null) {
+                        claim.get();
+                    }
+                }
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.util.concurrent.ExecutionException e) {
+            return true; // claims are only completed normally
+        }
+    }
+
+    /**
+     * Claims the values not yet claimed in this run, dropping values already queried and values on the exclusion
+     * list (logging the excluded ones).
+     *
+     * @param pendingElsewhere receives values another account claimed but has not finished querying
+     */
     private Set<String> filterLookupValues(Set<String> items, SmurfLookupAttribute attribute,
-                                           List<Map<String, Object>> excludedItems) {
-        Set<String> alreadyChecked = checkedValues.get(attribute);
+                                           List<Map<String, Object>> excludedItems, Set<String> pendingElsewhere) {
+        Map<String, CompletableFuture<Boolean>> claims = valueClaims.get(attribute);
         Set<String> toProcess = new LinkedHashSet<>();
         for (String item : items) {
             if (item == null || item.isBlank()) continue;
-            if (!alreadyChecked.add(item)) {
-                log.debug("Ignoring duplicate: {} [{}] already processed.", attribute.type(), item);
+            CompletableFuture<Boolean> claim = new CompletableFuture<>();
+            CompletableFuture<Boolean> existing;
+            // A claim handed back (false) between the lookup and the check is gone from the map: claim again.
+            while ((existing = claims.putIfAbsent(item, claim)) != null && Boolean.FALSE.equals(existing.getNow(null))) {
+                claims.remove(item, existing);
+            }
+            if (existing != null) {
+                if (existing.isDone()) {
+                    log.debug("Ignoring duplicate: {} [{}] already processed.", attribute.type(), item);
+                } else {
+                    pendingElsewhere.add(item);
+                }
                 continue;
             }
             boolean excluded = excludedItems.stream().anyMatch(excludedItem -> {
@@ -403,6 +514,7 @@ final class SmurfVillageLookup {
                 return excludedValue != null && item.equals(String.valueOf(excludedValue));
             });
             if (excluded) {
+                claim.complete(true); // settled: no account queries it in this run
                 if (!settings.suppressExcludedItems()) {
                     output(String.format("\n[excluded] [%s] = [%s] (in excluded_items.json, skipping)",
                             attribute.displayName(), item));
@@ -433,7 +545,7 @@ final class SmurfVillageLookup {
 
         int valueCount = valuesByAttribute.values().stream().mapToInt(Set::size).sum();
         view.showProcessingItem(valuesByAttribute.size() + " attributes: [" + valueCount + " value(s)]");
-        if (!waitUntilLookupMayContinue(true)) {
+        if (!waitUntilLookupMayContinue()) {
             return;
         }
 
@@ -486,7 +598,7 @@ final class SmurfVillageLookup {
         if (toProcess.isEmpty() || cancelRequested) return;
 
         view.showProcessingItem(attribute.type() + ": [" + toProcess.size() + " value(s)]");
-        if (!waitUntilLookupMayContinue(true)) {
+        if (!waitUntilLookupMayContinue()) {
             return;
         }
 
@@ -530,8 +642,17 @@ final class SmurfVillageLookup {
         }
 
         boolean showMatchedValues = toProcess.size() > 1;
-        reportAccounts(SmurfVillageMatching.lookupHeader(displayName, toProcess),
-                SmurfVillageMatching.otherAccounts(users, idOf(currentPlayer)), currentPlayer, relatedAccounts,
+        List<PlayerFX> otherAccounts = SmurfVillageMatching.otherAccounts(users, idOf(currentPlayer));
+        Set<String> headerValues = toProcess;
+        if (currentSettings.suppressNoMatches() && showMatchedValues) {
+            // Only the values that lead to another account; the rest would be "(no matches)" lines.
+            headerValues = new LinkedHashSet<>();
+            for (PlayerFX user : otherAccounts) {
+                headerValues.addAll(SmurfVillageMatching.matchingValues(user, attribute, toProcess));
+            }
+        }
+        reportAccounts(SmurfVillageMatching.lookupHeader(displayName, headerValues),
+                otherAccounts, currentPlayer, relatedAccounts,
                 user -> {
                     if (!showMatchedValues) return null;
                     List<String> matchedValues = SmurfVillageMatching.matchingValues(user, attribute, toProcess);
@@ -550,7 +671,7 @@ final class SmurfVillageLookup {
         String displayName = attribute.displayName();
 
         view.showProcessingItem(displayName + ": [" + value + "]");
-        if (!waitUntilLookupMayContinue(false)) {
+        if (!waitUntilLookupMayContinue()) {
             return;
         }
 
@@ -624,7 +745,10 @@ final class SmurfVillageLookup {
         }
 
         if (otherAccounts.isEmpty()) {
-            if (!onlyShowActive) localLog.append("\n(no matches)");
+            if (onlyShowActive || settings.suppressNoMatches()) {
+                return;
+            }
+            localLog.append("\n(no matches)");
         } else {
             if (currentPlayer != null) view.addAccount(currentPlayer);
             List<String> activeLines = new ArrayList<>();
@@ -668,7 +792,9 @@ final class SmurfVillageLookup {
             List<PlayerFX> results = userService.findUsersByAttribute("id", userId);
             return results.isEmpty() ? null : results.getFirst();
         } catch (Exception e) {
-            log.error("Error finding user ID {}", userId, e);
+            if (!isUserCancellation(e)) {
+                log.error("Error finding user ID {}", userId, e);
+            }
             return null;
         }
     }
@@ -676,19 +802,16 @@ final class SmurfVillageLookup {
     // --- pause and threshold prompt gate -----------------------------------------------------------------
 
     /** Waits while the lookup is paused or another worker's threshold prompt is open; false once cancelled. */
-    private boolean waitUntilLookupMayContinue(boolean logManualPause) {
+    private boolean waitUntilLookupMayContinue() {
         try {
             synchronized (pauseLock) {
                 while (paused) {
-                    if (logManualPause) {
-                        output("\n[paused] Waiting for resume.\n");
-                    }
                     pauseLock.wait();
                 }
             }
 
             synchronized (thresholdPromptLock) {
-                while (thresholdPromptOpen) {
+                while (thresholdPromptOpen && !cancelRequested) {
                     thresholdPromptLock.wait();
                 }
             }
@@ -705,8 +828,11 @@ final class SmurfVillageLookup {
                                                    String currentPlayerId) {
         try {
             synchronized (thresholdPromptLock) {
-                while (thresholdPromptOpen) {
+                while (thresholdPromptOpen && !cancelRequested) {
                     thresholdPromptLock.wait();
+                }
+                if (cancelRequested) {
+                    return ThresholdChoice.CANCEL;
                 }
                 thresholdPromptOpen = true;
             }
@@ -743,6 +869,13 @@ final class SmurfVillageLookup {
 
     // --- log output --------------------------------------------------------------------------------------
 
+    /** Shows that the run was cancelled, once per run and right away rather than in a worker's buffered log. */
+    private void showCancelNotice() {
+        if (cancelNoticeShown.compareAndSet(false, true)) {
+            view.appendLog("\n[cancelled] Lookup stopped; nothing more is sent.\n");
+        }
+    }
+
     private void output(String text) {
         StringBuilder buffer = logBuffer.get();
         if (buffer != null) {
@@ -764,7 +897,11 @@ final class SmurfVillageLookup {
         try {
             lookupAction.run();
         } catch (RuntimeException e) {
-            log.error("Error while capturing lookup output", e);
+            if (isUserCancellation(e)) {
+                showCancelNotice();
+            } else {
+                log.error("Error while capturing lookup output", e);
+            }
         } finally {
             logBuffer.remove();
         }

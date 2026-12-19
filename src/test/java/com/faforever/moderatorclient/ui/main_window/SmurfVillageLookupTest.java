@@ -47,9 +47,38 @@ class SmurfVillageLookupTest {
     }
 
     private static SmurfLookupSettings hashAndIp(int threshold, boolean prompt) {
+        return hashAndIp(threshold, prompt, false);
+    }
+
+    private static SmurfLookupSettings hashAndIp(int threshold, boolean prompt, boolean suppressNoMatches) {
         return new SmurfLookupSettings(
                 false, true, true, false, false, false, false, false, false,
-                threshold, prompt, false, false, false, false);
+                threshold, prompt, false, false, false, suppressNoMatches, false);
+    }
+
+    @Test
+    void valuesWithoutOtherAccountsAreListedUnlessSuppressed() {
+        PlayerFX current = player("1", IP, HASH);
+        when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt())).thenReturn(List.of(current));
+        lookup.configure(hashAndIp(10, false), 1);
+
+        lookup.lookup("1", current);
+
+        assertThat(view.log(), containsString("(no matches)"));
+    }
+
+    @Test
+    void suppressNoMatchesHidesValuesWithoutOtherAccounts() {
+        PlayerFX current = player("1", IP, HASH);
+        when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt())).thenReturn(List.of(current));
+        lookup.configure(hashAndIp(10, false, true), 1);
+
+        lookup.lookup("1", current);
+
+        String log = view.log();
+        assertThat(log.contains("(no matches)"), is(false));
+        assertThat(log.contains(HASH), is(false));
+        assertThat(log, containsString("== Checking PlayerID: 1 =="));
     }
 
     @Test
@@ -115,8 +144,61 @@ class SmurfVillageLookupTest {
 
         assertThat(lookup.isCancelRequested(), is(true));
         assertThat(view.accounts, is(List.of()));
-        lookup.clearStopRequest();
+        assertThat(lookup.tryBeginRun(), is(true));
         assertThat(lookup.isCancelRequested(), is(false));
+    }
+
+    @Test
+    void aSecondRunCannotStartOrClearTheStopOfTheFirst() {
+        assertThat(lookup.tryBeginRun(), is(true));
+        lookup.stop();
+
+        assertThat(lookup.tryBeginRun(), is(false));
+        assertThat(lookup.isCancelRequested(), is(true));
+
+        lookup.endRun();
+        assertThat(lookup.tryBeginRun(), is(true));
+        assertThat(lookup.isCancelRequested(), is(false));
+    }
+
+    @Test
+    void suppressNoMatchesListsOnlyTheValuesThatLeadToAnotherAccount() {
+        PlayerFX current = player("1", null, "h1", "h2");
+        PlayerFX related = player("2", null, "h1");
+        when(userService.findUsersForSmurfLookup(anyString(), anyCollection(), anyInt()))
+                .thenReturn(List.of(current, related));
+        lookup.configure(hashAndIp(10, false, true), 1);
+
+        lookup.lookup("1", current);
+
+        String log = view.log();
+        assertThat(log, containsString("[hash]  h1"));
+        assertThat(log.contains("h2"), is(false));
+    }
+
+    @Test
+    void aValueAnotherWorkerFailedToQueryIsQueriedByTheAccountThatWaitedForIt() throws InterruptedException {
+        java.util.Map<String, PlayerFX> accounts = new java.util.LinkedHashMap<>();
+        accounts.put("1", player("1", null, HASH));
+        accounts.put("2", player("2", null, HASH));
+        java.util.concurrent.CountDownLatch bothStarted = new java.util.concurrent.CountDownLatch(2);
+        view.onProcessingPlayer = playerId -> bothStarted.countDown();
+        AtomicInteger calls = new AtomicInteger();
+        when(userService.findUsersForSmurfLookup(anyString(), anyCollection(), anyInt())).thenAnswer(invocation -> {
+            if (calls.incrementAndGet() == 1) {
+                // Fail only once the other account has found this value claimed and is waiting for it.
+                bothStarted.await();
+                Thread.sleep(200);
+                throw new ResourceAccessException("connection reset");
+            }
+            return List.of();
+        });
+        lookup.configure(hashAndIp(10, false), 2);
+        lookup.tryBeginRun();
+
+        lookup.runBulk(accounts, false, new AtomicInteger(), progress -> {}, () -> false, checked -> {});
+
+        verify(userService, times(2)).findUsersForSmurfLookup(anyString(), anyCollection(), anyInt());
     }
 
     @Test
@@ -165,11 +247,35 @@ class SmurfVillageLookupTest {
     }
 
     @Test
-    void stopEndsTheAccountLoopOnce() {
-        assertThat(lookup.mayContinueWithNextAccount(), is(true));
-        lookup.stop();
-        assertThat(lookup.mayContinueWithNextAccount(), is(false));
-        assertThat(lookup.mayContinueWithNextAccount(), is(true));
+    void stopDuringABulkRunSendsNothingMoreAndSaysSoOnce() throws InterruptedException {
+        java.util.Map<String, PlayerFX> accounts = new java.util.LinkedHashMap<>();
+        for (int i = 1; i <= 5; i++) {
+            accounts.put(String.valueOf(i), player(String.valueOf(i), "198.51.100." + i, HASH + i));
+        }
+        when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt())).thenAnswer(invocation -> {
+            lookup.stop();
+            return List.of();
+        });
+        lookup.configure(hashAndIp(10, false), 1);
+        lookup.tryBeginRun();
+
+        SmurfVillageLookup.BulkResult result = lookup.runBulk(accounts, false, new AtomicInteger(),
+                progress -> {}, () -> false, checked -> {});
+
+        assertThat(result.cancelled(), is(true));
+        verify(userService, times(1)).findUsersForSmurfLookupAnyOf(anyMap(), anyInt());
+        String log = view.log();
+        assertThat(log.indexOf("[cancelled]"), is(log.lastIndexOf("[cancelled]")));
+        assertThat(log, containsString("[cancelled]"));
+    }
+
+    @Test
+    void pauseAndResumeAreLoggedOnceRightAway() {
+        lookup.togglePause();
+        lookup.togglePause();
+
+        assertThat(view.log(), containsString("[paused]"));
+        assertThat(view.log(), containsString("[resumed]"));
     }
 
     private static final class RecordingView implements SmurfVillageLookup.View {
@@ -191,8 +297,11 @@ class SmurfVillageLookupTest {
             logEntries.add(text);
         }
 
+        java.util.function.Consumer<String> onProcessingPlayer = playerId -> {};
+
         @Override
         public void showProcessingPlayer(String playerId) {
+            onProcessingPlayer.accept(playerId);
         }
 
         @Override

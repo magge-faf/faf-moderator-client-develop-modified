@@ -15,7 +15,7 @@ class SmurfLookupSettingsTest {
     @Test
     void withSuppressCleanOutputPreservesOtherSnapshotValues() {
         SmurfLookupSettings settings = new SmurfLookupSettings(
-                true, true, true, true, true, true, true, true, true, 25, true, true, false, false, true);
+                true, true, true, true, true, true, true, true, true, 25, true, true, false, false, true, true);
 
         SmurfLookupSettings updated = settings.withSuppressCleanOutput(true);
 
@@ -25,13 +25,14 @@ class SmurfLookupSettingsTest {
         assertThat(updated.onlyShowActive(), is(true));
         assertThat(updated.suppressCleanOutput(), is(true));
         assertThat(updated.suppressExcludedItems(), is(false));
+        assertThat(updated.suppressNoMatches(), is(true));
         assertThat(updated.catchFirstLayerOnly(), is(true));
     }
 
     @Test
     void withAllLookupIdentifiersEnabledTurnsOnOnlyLookupFlagsWithoutChangingOtherSettings() {
         SmurfLookupSettings settings = new SmurfLookupSettings(
-                false, false, false, false, false, false, false, false, false, 25, false, false, false, false, false);
+                false, false, false, false, false, false, false, false, false, 25, false, false, false, false, false, false);
 
         SmurfLookupSettings updated = settings.withAllLookupIdentifiersEnabled();
 

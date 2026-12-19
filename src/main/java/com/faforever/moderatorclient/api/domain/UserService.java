@@ -146,6 +146,29 @@ public class UserService {
         return playerMapper.mapToFx(allPlayers);
     }
 
+    /**
+     * Of the {@code maxPageSize} newest accounts (by id), those that logged in at or after {@code since}, with
+     * the lean Smurf Village data and newest first. The server does the filtering, so only the accounts the
+     * Latest Registrations check needs are transferred: one tiny request for the oldest account of that window
+     * (counted in accounts, so gaps in the ids do not shrink it), then the matches.
+     */
+    public List<PlayerFX> findRecentlyActiveLatestRegistrations(@NotNull java.time.Instant since) {
+        int window = environmentProperties.getMaxPageSize();
+        List<Player> oldestInWindow = fafApi.getPage(Player.class, ElideNavigator.of(Player.class)
+                .collection()
+                .addSortingRule("id", false), 1, window, Collections.emptyMap());
+        // Fewer accounts than the window: all of them are in it.
+        var filter = oldestInWindow.isEmpty()
+                ? ElideNavigator.qBuilder().instant("lastLogin").after(since, false)
+                : ElideNavigator.qBuilder().intNum("id").gte(Integer.parseInt(oldestInWindow.getFirst().getId()))
+                        .and().instant("lastLogin").after(since, false);
+        ElideNavigatorOnCollection<Player> navigator = addSmurfLookupIncludes(ElideNavigator.of(Player.class)
+                .collection()
+                .setFilter(filter)
+                .addSortingRule("id", false));
+        return playerMapper.mapToFx(fafApi.getMany(Player.class, navigator, window, Collections.emptyMap()));
+    }
+
     public List<PlayerFX> findUsersByAttribute(@NotNull String attribute, @NotNull String pattern) {
         return findUsersByAttribute(attribute, pattern, Integer.MAX_VALUE);
     }
