@@ -21,7 +21,6 @@ import com.faforever.moderatorclient.config.local.LocalPreferences;
 import com.faforever.moderatorclient.mapstruct.GamePlayerStatsMapper;
 import com.faforever.moderatorclient.ui.*;
 import com.faforever.moderatorclient.ui.domain.*;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
@@ -100,7 +99,6 @@ import java.util.stream.Collectors;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Alert.AlertType;
 import javafx.scene.control.ButtonType;
-import org.springframework.web.client.HttpClientErrorException;
 
 @Slf4j
 @Component
@@ -149,7 +147,6 @@ public class UserManagementController implements Controller<SplitPane> {
     @FXML
     public Label ProgressLabelRecentAccountsSmurfCheck;
     public Label searchHistoryLabel;
-    private volatile boolean cancelRequestedByUser = false;
     @FXML
     public Tab smurfOutputTab;
     @FXML
@@ -186,21 +183,11 @@ public class UserManagementController implements Controller<SplitPane> {
     @FXML
     private Button checkRecentAccountsForSmurfsPauseButton;
 
-    private volatile boolean isPaused = false;
-    private volatile boolean isStopped = false;
-    private final Object pauseLock = new Object();
-    private final Object thresholdPromptLock = new Object();
-    private volatile boolean thresholdPromptOpen = false;
-
-    // Snapshot of UI state captured on FX thread before each background task starts.
-    // Background threads read this instead of touching live JavaFX nodes.
-    private volatile SmurfLookupSettings smurfLookupSettings = SmurfLookupSettings.defaults();
-    private volatile int smurfLookupWorkerCount = DEFAULT_BULK_SMURF_LOOKUP_PARALLELISM;
+    /** Runs Smurf Village lookups; holds their checked values, pause/stop state and the threshold prompt gate. */
+    private SmurfVillageLookup smurfVillageLookup;
 
     @FXML
     public Button checkRecentAccountsForSmurfsStopButton;
-    private final StringBuilder logOutput = new StringBuilder();
-    private final ThreadLocal<StringBuilder> bulkLookupLogBuffer = new ThreadLocal<>();
     private final UiService uiService;
     private final com.faforever.moderatorclient.ui.NewFeatureBadgeService newFeatureBadgeService;
     private final PlatformService platformService;
@@ -313,19 +300,11 @@ public class UserManagementController implements Controller<SplitPane> {
     @FXML
     private Button minimizeUserNotesButton;
 
-    private final File EXCLUDED_ITEMS_FILE =
-            ApplicationPaths.resolveConfigurationDirectory().resolve("excluded_items.json").toFile();
-
-    private static final File AUTO_CONTINUE_THRESHOLD_FILE =
-            ApplicationPaths.resolveConfigurationDirectory().resolve("auto_continue_threshold_values.json").toFile();
-    private static final ObjectMapper AUTO_CONTINUE_OBJECT_MAPPER = new ObjectMapper();
-    private final Set<String> autoContinueThresholdKeys = ConcurrentHashMap.newKeySet();
-
     private final LocalPreferences localPreferences;
 
     @FXML
     public void initialize() {
-        loadAutoContinueThresholdValues();
+        smurfVillageLookup = new SmurfVillageLookup(userService, new SmurfVillageView());
         allUserDetailTabs.addAll(userDetailsTabPane.getTabs());
         loadStateCheckBox();
         addListeners();
@@ -1427,9 +1406,8 @@ public class UserManagementController implements Controller<SplitPane> {
         captureSmurfCheckSettings(false);
         clearUserSearchResults();
         resetPreviousStateSmurfVillageLookup();
-        cancelRequestedByUser = false;
+        smurfVillageLookup.clearStopRequest();
         Set<String> userIds = bansController.loadExistingBannedUserIds(filePath);
-        int workerCount = smurfLookupWorkerCount;
 
         if (userIds.isEmpty()) {
             Platform.runLater(() -> progressLabel.setText("Sync in banTab first."));
@@ -1443,8 +1421,8 @@ public class UserManagementController implements Controller<SplitPane> {
             @Override
             protected Void call() throws InterruptedException {
                 startTime = System.currentTimeMillis();
-                runBulkSmurfLookup(userIds, workerCount, "smurf management".equals(taskName),
-                        processedCount, progressLabel, this::isCancelled);
+                smurfVillageLookup.runBulk(userIds, "smurf management".equals(taskName), processedCount,
+                        text -> Platform.runLater(() -> progressLabel.setText(text)), this::isCancelled);
                 return null;
             }
 
@@ -1468,7 +1446,7 @@ public class UserManagementController implements Controller<SplitPane> {
                     }
 
                     int processed = processedCount.get();
-                    if (cancelRequestedByUser) {
+                    if (smurfVillageLookup.isCancelRequested()) {
                         progressLabel.setText("Cancelled: " + processed + "/" + userIds.size() + " users in " + formattedTime + ".");
                     } else {
                         progressLabel.setText("Done: " + processed + "/" + userIds.size() + " users in " + formattedTime + ".");
@@ -1488,82 +1466,6 @@ public class UserManagementController implements Controller<SplitPane> {
         };
 
         new Thread(task).start();
-    }
-
-    /**
-     * Checks {@code userIds} with {@code workerCount} users in flight at once. Every API call still goes
-     * through the client-wide request limit, so more workers only keep that budget busy instead of idling
-     * on one response at a time. Each user's log is buffered on its worker thread and appended as one block,
-     * the already-checked sets are shared so a value is queried once per run, and threshold prompts are
-     * shown one at a time while the other workers wait.
-     */
-    private void runBulkSmurfLookup(Set<String> userIds, int workerCount, boolean saveToSmurfManagement,
-                                    AtomicInteger processedCount, Label progressLabel,
-                                    java.util.function.BooleanSupplier taskCancelled) throws InterruptedException {
-        int total = userIds.size();
-        int workers = Math.max(1, Math.min(workerCount, total));
-        Map<String, PlayerFX> refreshedPlayers = new ConcurrentHashMap<>();
-        Platform.runLater(() -> progressLabel.setText("Processing " + total + " users with " + workers + " worker(s)..."));
-
-        AtomicInteger threadNumber = new AtomicInteger();
-        ExecutorService executor = Executors.newFixedThreadPool(workers, runnable -> {
-            Thread thread = new Thread(runnable, "bulk-smurf-lookup-" + threadNumber.incrementAndGet());
-            thread.setDaemon(true);
-            return thread;
-        });
-        try {
-            for (String userId : userIds) {
-                executor.execute(() -> {
-                    if (taskCancelled.getAsBoolean() || cancelRequestedByUser) {
-                        return;
-                    }
-                    try {
-                        if (saveToSmurfManagement && waitUntilLookupMayContinue(false)) {
-                            PlayerFX playerFX = findUserById(userId);
-                            if (playerFX != null) {
-                                refreshedPlayers.put(userId, playerFX);
-                            }
-                        }
-                        onSmurfVillageLookup(userId);
-                    } catch (RuntimeException e) {
-                        if (!isUserCancellation(e)) {
-                            log.error("Error processing user ID {}", userId, e);
-                        }
-                    }
-                    int processed = processedCount.incrementAndGet();
-                    Platform.runLater(() -> progressLabel.setText(
-                            processed + "/" + total + " users processed (" + workers + " worker(s))..."));
-                });
-            }
-            executor.shutdown();
-            while (!executor.awaitTermination(1, TimeUnit.SECONDS)) {
-                if (taskCancelled.getAsBoolean()) {
-                    cancelRequestedByUser = true;
-                }
-            }
-        } finally {
-            executor.shutdownNow();
-            if (!refreshedPlayers.isEmpty()) {
-                ViewHelper.applyBulkPlayerUpdates(refreshedPlayers,
-                        SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, "Added by Run Smurf Management");
-            }
-        }
-    }
-
-    private String captureLookupOutput(Runnable lookupAction) {
-        StringBuilder existingBuffer = bulkLookupLogBuffer.get();
-        if (existingBuffer != null) {
-            lookupAction.run();
-            return "";
-        }
-
-        bulkLookupLogBuffer.set(new StringBuilder());
-        try {
-            lookupAction.run();
-        } catch (RuntimeException e) {
-            log.error("Error while capturing lookup output", e);
-        }
-        return drainBulkLookupLogBuffer();
     }
 
     private int readBulkSmurfLookupParallelism() {
@@ -1586,490 +1488,51 @@ public class UserManagementController implements Controller<SplitPane> {
         return normalizedValue;
     }
 
-    /**
-     * Synchronous method to find a user by ID.
-     */
-    private PlayerFX findUserById(String userId) {
-        try {
-            List<PlayerFX> results = userService.findUsersByAttribute("id", userId);
-            return results.isEmpty() ? null : results.getFirst();
-        } catch (Exception e) {
-            log.error("Error finding user ID {}", userId, e);
-            return null;
-        }
-    }
-
-    public void userSearchSmurfVillageAddToUserTable(String userID) {
-        List<PlayerFX> usersFound = userService.findUsersByAttribute("id", userID);
-        Platform.runLater(() -> {
-            if (users.stream().noneMatch(u -> u.getId().equals(userID))) {
-                users.addAll(usersFound);
-            }
-        });
-    }
-
-    public List<Map<String, Object>> loadExcludedItemsFromJson() {
-        File excludedItemsFile = EXCLUDED_ITEMS_FILE;
-        List<Map<String, Object>> excludedItems = new ArrayList<>();
-
-        try {
-            if (excludedItemsFile.exists() && excludedItemsFile.length() > 0) {
-                ObjectMapper mapper = new ObjectMapper();
-                TypeReference<Map<String, List<Map<String, Object>>>> typeRef = new TypeReference<>() {
-                };
-                Map<String, List<Map<String, Object>>> rootData = mapper.readValue(excludedItemsFile, typeRef);
-                excludedItems = rootData.getOrDefault("excluded_items", new ArrayList<>());
-            } else {
-                log.debug("Excluded items file is empty or missing: {}", excludedItemsFile.getAbsolutePath());
-            }
-        } catch (IOException e) {
-            log.error("Failed to load excluded items: {}", e.getMessage());
-        }
-
-        return excludedItems;
-    }
-
     @FXML
     private void checkRecentAccountsForSmurfsPause() {
-        synchronized (pauseLock) {
-            // Toggle pause/resume state
-            isPaused = !isPaused;
-
-            if (isPaused) {
-                checkRecentAccountsForSmurfsPauseButton.setText("Resume");
-            } else {
-                checkRecentAccountsForSmurfsPauseButton.setText("Pause");
-                pauseLock.notifyAll();
-            }
-        }
+        checkRecentAccountsForSmurfsPauseButton.setText(smurfVillageLookup.togglePause() ? "Resume" : "Pause");
     }
 
     @FXML
     public void checkRecentAccountsForSmurfsStop() {
-        synchronized (pauseLock) {
-            isPaused = false;
-            isStopped = true;
-            cancelRequestedByUser = true;
-            checkRecentAccountsForSmurfsPauseButton.setText("Pause");
-            pauseLock.notifyAll();
-        }
+        smurfVillageLookup.stop();
+        checkRecentAccountsForSmurfsPauseButton.setText("Pause");
     }
 
-    private static String displayAttribute(String property) {
-        return property.contains(".") ? property.substring(property.lastIndexOf('.') + 1) : property;
-    }
-
-    /**
-     * Looks up all attributes of one account. With more than one attribute left this is a single request that
-     * ORs them, instead of one request per attribute; the matches are then grouped back per attribute from the
-     * returned accounts' own hardware ids, so the output and the per-attribute threshold handling stay the same.
-     * Falls back to one request per attribute when the combined result may be incomplete (probe cap reached, an
-     * account that matches no queried value, or the server rejecting the combined query).
-     */
-    private void lookupAttributes(Map<String, Set<String>> valuesByProperty, Map<String, String> typeByProperty,
-                                  Map<String, PlayerFX> cumulativeAccounts, PlayerFX currentPlayer,
-                                  List<Map<String, Object>> excludedItems) {
-        if (valuesByProperty.isEmpty() || cancelRequestedByUser) return;
-        if (valuesByProperty.size() == 1) {
-            Map.Entry<String, Set<String>> only = valuesByProperty.entrySet().iterator().next();
-            lookupAttributeValues(only.getValue(), only.getKey(), typeByProperty.get(only.getKey()),
-                    cumulativeAccounts, currentPlayer, excludedItems);
-            return;
+    /** The user tab as the Smurf Village lookup sees it; called from lookup worker threads. */
+    private final class SmurfVillageView implements SmurfVillageLookup.View {
+        @Override
+        public void appendLog(String text) {
+            updateSmurfVillageLogTextArea(text);
         }
 
-        int valueCount = valuesByProperty.values().stream().mapToInt(Set::size).sum();
-        Platform.runLater(() -> statusTextFieldProcessingItem.setText(
-                valuesByProperty.size() + " attributes: [" + valueCount + " value(s)]"));
-        if (!waitUntilLookupMayContinue(true)) {
-            return;
+        @Override
+        public void showProcessingPlayer(String playerId) {
+            Platform.runLater(() -> statusTextFieldProcessingPlayerID.setText(playerId));
         }
 
-        int probeLimit = smurfLookupSettings.promptOnThreshold() ? thresholdProbeLimit(currentPlayer != null) : Integer.MAX_VALUE;
-        int cap = probeLimit == Integer.MAX_VALUE
-                ? Integer.MAX_VALUE
-                : (int) Math.min((long) probeLimit * valuesByProperty.size(), Integer.MAX_VALUE - 1L);
-        List<PlayerFX> users;
-        try {
-            users = userService.findUsersForSmurfLookupAnyOf(valuesByProperty, cap);
-        } catch (org.springframework.web.client.RestClientResponseException e) {
-            log.debug("Combined smurf lookup failed ({}), using one request per attribute", e.getStatusCode());
-            users = null;
-        } catch (RuntimeException e) {
-            if (isUserCancellation(e)) return;
-            throw e;
+        @Override
+        public void showProcessingItem(String text) {
+            Platform.runLater(() -> statusTextFieldProcessingItem.setText(text));
         }
 
-        Map<String, List<PlayerFX>> matchesByProperty = users == null || users.size() >= cap
-                ? null
-                : groupByMatchedAttribute(users, valuesByProperty, currentPlayer);
-        if (matchesByProperty == null) {
-            for (Map.Entry<String, Set<String>> entry : valuesByProperty.entrySet()) {
-                if (cancelRequestedByUser) return;
-                lookupAttributeValues(entry.getValue(), entry.getKey(), typeByProperty.get(entry.getKey()),
-                        cumulativeAccounts, currentPlayer, excludedItems);
-            }
-            return;
+        @Override
+        public void addAccount(PlayerFX player) {
+            addPlayerDirectlyToTable(player);
         }
 
-        for (Map.Entry<String, Set<String>> entry : valuesByProperty.entrySet()) {
-            if (cancelRequestedByUser) return;
-            reportAttributeMatches(entry.getValue(), entry.getKey(), displayAttribute(entry.getKey()),
-                    matchesByProperty.get(entry.getKey()), cumulativeAccounts, currentPlayer, excludedItems);
-        }
-    }
-
-    /**
-     * Splits a combined lookup result into the accounts matched per attribute, or {@code null} if an account
-     * other than the checked one matches none of the queried values (the server matched it some other way,
-     * e.g. by case), in which case the groups cannot be trusted.
-     */
-    private Map<String, List<PlayerFX>> groupByMatchedAttribute(List<PlayerFX> users, Map<String, Set<String>> valuesByProperty,
-                                                                PlayerFX currentPlayer) {
-        Map<String, List<PlayerFX>> matchesByProperty = new LinkedHashMap<>();
-        valuesByProperty.keySet().forEach(property -> matchesByProperty.put(property, new ArrayList<>()));
-        String currentPlayerId = currentPlayer != null ? currentPlayer.getId() : null;
-        for (PlayerFX user : users) {
-            boolean matched = false;
-            for (Map.Entry<String, Set<String>> entry : valuesByProperty.entrySet()) {
-                if (!getMatchingAttributeValues(user, entry.getKey(), entry.getValue()).isEmpty()) {
-                    matchesByProperty.get(entry.getKey()).add(user);
-                    matched = true;
-                }
-            }
-            if (!matched && !Objects.equals(user.getId(), currentPlayerId)) {
-                log.debug("Combined smurf lookup returned account {} that matches no queried value", user.getId());
-                return null;
-            }
-        }
-        return matchesByProperty;
-    }
-
-    /** Drops values already checked in this run and values on the exclusion list (logging the excluded ones). */
-    private Set<String> filterLookupValues(Set<String> items, String property, Set<String> alreadyCheckedSet,
-                                           String type, List<Map<String, Object>> excludedItems) {
-        String displayAttr = displayAttribute(property);
-        Set<String> toProcess = new LinkedHashSet<>();
-        for (String item : items) {
-            if (item == null || item.isBlank()) continue;
-            if (!alreadyCheckedSet.add(item)) {
-                log.debug("Ignoring duplicate: {} [{}] already processed.", type, item);
-                continue;
-            }
-            boolean excluded = false;
-            for (Map<String, Object> exItem : excludedItems) {
-                Object val = exItem.get(property);
-                if (val != null && item.equals(String.valueOf(val))) {
-                    excluded = true;
-                    break;
-                }
-            }
-            if (excluded) {
-                if (!smurfLookupSettings.suppressExcludedItems()) {
-                    updateSmurfVillageLogTextArea(String.format(
-                            "\n[excluded] [%s] = [%s] (in excluded_items.json, skipping)", displayAttr, item));
-                }
-            } else {
-                toProcess.add(item);
-            }
-        }
-        return toProcess;
-    }
-
-    /** One attribute in one request, then reported. */
-    private void lookupAttributeValues(Set<String> toProcess, String property, String type,
-                                       Map<String, PlayerFX> cumulativeAccounts, PlayerFX currentPlayer,
-                                       List<Map<String, Object>> excludedItems) {
-        if (toProcess.isEmpty() || cancelRequestedByUser) return;
-        String displayAttr = displayAttribute(property);
-
-        Platform.runLater(() -> statusTextFieldProcessingItem.setText(type + ": [" + toProcess.size() + " value(s)]"));
-
-        if (!waitUntilLookupMayContinue(true)) {
-            return;
-        }
-
-        List<PlayerFX> users;
-        try {
-            users = userService.findUsersForSmurfLookup(property, toProcess,
-                    smurfLookupSettings.promptOnThreshold() ? thresholdProbeLimit(currentPlayer != null) : Integer.MAX_VALUE);
-        } catch (HttpClientErrorException e) {
-            updateSmurfVillageLogTextArea(String.format(
-                    "\n[error] fetching users for [%s] batch: %s\n", displayAttr, e.getMessage()));
-            return;
-        } catch (RuntimeException e) {
-            if (isUserCancellation(e)) return;
-            throw e;
-        }
-
-        reportAttributeMatches(toProcess, property, displayAttr, users, cumulativeAccounts, currentPlayer, excludedItems);
-    }
-
-    /**
-     * Prints the accounts {@code users} found for one attribute's values and queues them for the related-account
-     * check. Over the threshold, each value is looked up on its own so it can be excluded, continued or cancelled.
-     */
-    private void reportAttributeMatches(Set<String> toProcess, String property, String displayAttr, List<PlayerFX> users,
-                                        Map<String, PlayerFX> cumulativeAccounts, PlayerFX currentPlayer,
-                                        List<Map<String, Object>> excludedItems) {
-        if (smurfLookupSettings.promptOnThreshold() && users.size() > smurfLookupSettings.threshold()) {
-            // Batch exceeded threshold — fall back to per-value so each hot value
-            // can be individually excluded, continued, or used to cancel.
-            updateSmurfVillageLogTextArea(String.format(
-                    "\n[%s] batch exceeded threshold (%d) - switching to per-value for exclusion control",
-                    displayAttr, smurfLookupSettings.threshold()));
-            for (String value : toProcess) {
-                if (cancelRequestedByUser) return;
-                processSingleValue(value, property, displayAttr, cumulativeAccounts, currentPlayer, excludedItems);
-            }
-            return;
-        }
-
-        String currentPlayerId = currentPlayer != null ? currentPlayer.getId() : null;
-        String headerLine = formatLookupHeader(displayAttr, toProcess);
-        boolean showMatchedValues = toProcess.size() > 1;
-
-        // Deduplicate by player ID — API may return the same player for multiple matching values
-        Map<String, PlayerFX> deduplicated = new LinkedHashMap<>();
-        for (PlayerFX p : users) {
-            if (p.getId() != null) deduplicated.putIfAbsent(p.getId(), p);
-        }
-
-        List<PlayerFX> otherAccounts = deduplicated.values().stream()
-                .filter(p -> !p.getId().equals(currentPlayerId))
-                .toList();
-
-        StringBuilder localLog = new StringBuilder();
-        boolean headerEmitted = false;
-        if (!smurfLookupSettings.onlyShowActive()) {
-            localLog.append(headerLine);
-            headerEmitted = true;
-        }
-
-        if (otherAccounts.isEmpty()) {
-            if (!smurfLookupSettings.onlyShowActive()) localLog.append("\n(no matches)");
-        } else {
-            if (currentPlayer != null) addPlayerDirectlyToTable(currentPlayer);
-            List<String> activeLines = new ArrayList<>();
-            for (PlayerFX user : otherAccounts) {
-                BanInfoFX ban = user.getBans().stream()
-                        .filter(b -> b.getBanStatus() == BanStatus.BANNED)
-                        .findFirst()
-                        .orElse(null);
-                if (smurfLookupSettings.onlyShowActive() && ban != null) continue;
-                String banInfo;
-                String prefix;
-                if (ban == null) {
-                    banInfo = "ACTIVE";
-                    prefix = "+";
-                } else if (ban.getExpiresAt() == null) {
-                    banInfo = "PERM-BANNED";
-                    prefix = "-";
-                } else {
-                    banInfo = "TEMP-BANNED until " + ban.getExpiresAt()
-                            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
-                    prefix = "~";
-                }
-                activeLines.add(String.format("\n    %s  %s  id: %s   %s",
-                        prefix, user.getLogin(), user.getId(), banInfo));
-                if (showMatchedValues) {
-                    List<String> matchedValues = getMatchingAttributeValues(user, property, toProcess);
-                    if (!matchedValues.isEmpty()) {
-                        activeLines.add(String.format("\n      shared %s: %s", displayAttr, String.join(" | ", matchedValues)));
-                    }
-                }
-                addPlayerDirectlyToTable(user);
-                cumulativeAccounts.putIfAbsent(user.getId(), user);
-            }
-            if (!activeLines.isEmpty()) {
-                if (smurfLookupSettings.onlyShowActive() && !headerEmitted) localLog.append(headerLine);
-                activeLines.forEach(localLog::append);
-            }
-        }
-
-        if (localLog.length() > 0) updateSmurfVillageLogTextArea(localLog.toString());
-    }
-
-    private void processSingleValue(String value, String property, String displayAttr,
-                                     Map<String, PlayerFX> cumulativeAccounts, PlayerFX currentPlayer,
-                                     List<Map<String, Object>> excludedItems) {
-        if (cancelRequestedByUser) return;
-
-        Platform.runLater(() -> statusTextFieldProcessingItem.setText(displayAttr + ": [" + value + "]"));
-
-        if (!waitUntilLookupMayContinue(false)) {
-            return;
-        }
-
-        List<PlayerFX> foundUsers;
-        try {
-            foundUsers = userService.findUsersForSmurfLookup(property, List.of(value),
-                    smurfLookupSettings.promptOnThreshold() ? thresholdProbeLimit(currentPlayer != null) : Integer.MAX_VALUE);
-        } catch (HttpClientErrorException e) {
-            updateSmurfVillageLogTextArea(String.format(
-                    "\n[error] fetching users for [%s] = [%s]: %s\n", displayAttr, value, e.getMessage()));
-            return;
-        } catch (RuntimeException e) {
-            if (isUserCancellation(e)) return;
-            throw e;
-        }
-
-        List<PlayerFX> otherAccounts = findOtherAccounts(foundUsers, currentPlayer);
-
-        if (smurfLookupSettings.promptOnThreshold() && otherAccounts.size() > smurfLookupSettings.threshold()) {
-            if (isAutoContinueThreshold(property, value)) {
-                otherAccounts = findOtherAccounts(
-                        userService.findUsersForSmurfLookup(property, value, Integer.MAX_VALUE, smurfLookupWorkerCount, ignored -> {}),
-                        currentPlayer);
-            } else {
-                ThresholdDecision decision = resolveThresholdDecision(value, property, displayAttr, otherAccounts, currentPlayer);
-                switch (decision) {
-                    case CANCEL -> {
-                        cancelRequestedByUser = true;
-                        return;
-                    }
-                    case EXCLUDE -> {
-                        Map<String, Object> newExcluded = new LinkedHashMap<>();
-                        newExcluded.put(property, value);
-                        newExcluded.put("AddedOn", LocalDateTime.now().toString());
-                        newExcluded.put(
-                                "comment",
-                                String.format(
-                                        "Excluded by user prompt: more than %d related accounts found for [%s = %s]",
-                                        smurfLookupSettings.threshold(),
-                                        property,
-                                        value));
-                        excludedItems.add(newExcluded);
-                        excludedHardwareItemsController.saveExcludedItem(newExcluded);
-                        updateSmurfVillageLogTextArea(String.format(
-                                "\n[excluded] [%s] = [%s] (added to exclusion list)", displayAttr, value));
-                        return;
-                    }
-                    case CONTINUE -> otherAccounts = findOtherAccounts(
-                            userService.findUsersForSmurfLookup(property, value, Integer.MAX_VALUE, smurfLookupWorkerCount, ignored -> {}),
-                            currentPlayer);
-                    case CONTINUE_ALWAYS -> {
-                        saveAutoContinueThresholdValue(property, value);
-                        otherAccounts = findOtherAccounts(
-                                userService.findUsersForSmurfLookup(property, value, Integer.MAX_VALUE, smurfLookupWorkerCount, ignored -> {}),
-                                currentPlayer);
-                    }
-                }
-            }
-        }
-
-        String headerLine = String.format("\n[%s]  %s", displayAttr, value);
-        StringBuilder localLog = new StringBuilder();
-        boolean headerEmitted = false;
-
-        if (!smurfLookupSettings.onlyShowActive()) {
-            localLog.append(headerLine);
-            headerEmitted = true;
-        }
-
-        if (otherAccounts.isEmpty()) {
-            if (!smurfLookupSettings.onlyShowActive()) localLog.append("\n(no matches)");
-        } else {
-            if (currentPlayer != null) addPlayerDirectlyToTable(currentPlayer);
-            List<String> activeLines = new ArrayList<>();
-            for (PlayerFX user : otherAccounts) {
-                BanInfoFX ban = user.getBans().stream()
-                        .filter(b -> b.getBanStatus() == BanStatus.BANNED)
-                        .findFirst().orElse(null);
-                if (smurfLookupSettings.onlyShowActive() && ban != null) continue;
-                String banInfo;
-                String prefix;
-                if (ban == null) {
-                    banInfo = "ACTIVE"; prefix = "+";
-                } else if (ban.getExpiresAt() == null) {
-                    banInfo = "PERM-BANNED"; prefix = "-";
-                } else {
-                    banInfo = "TEMP-BANNED until " + ban.getExpiresAt()
-                            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
-                    prefix = "~";
-                }
-                activeLines.add(String.format("\n    %s  %s  id: %s   %s",
-                        prefix, user.getLogin(), user.getId(), banInfo));
-                addPlayerDirectlyToTable(user);
-                cumulativeAccounts.putIfAbsent(user.getId(), user);
-            }
-            if (!activeLines.isEmpty()) {
-                if (smurfLookupSettings.onlyShowActive() && !headerEmitted) localLog.append(headerLine);
-                activeLines.forEach(localLog::append);
-            }
-        }
-
-        if (localLog.length() > 0) updateSmurfVillageLogTextArea(localLog.toString());
-    }
-
-    private int thresholdProbeLimit(boolean probeIncludesCurrentPlayer) {
-        if (smurfLookupSettings.threshold() >= Integer.MAX_VALUE - 1) {
-            return Integer.MAX_VALUE;
-        }
-        // findOtherAccounts() strips the current player out of the probe results before comparing against
-        // the threshold, so the raw fetch needs one extra slot to avoid the current player's own match
-        // silently swallowing a truncated "other account" and hiding a real threshold breach.
-        int limit = smurfLookupSettings.threshold() + 1;
-        return Math.max(1, probeIncludesCurrentPlayer ? limit + 1 : limit);
-    }
-
-    private List<PlayerFX> findOtherAccounts(List<PlayerFX> users, PlayerFX currentPlayer) {
-        String currentPlayerId = currentPlayer != null ? currentPlayer.getId() : null;
-
-        Map<String, PlayerFX> deduplicated = new LinkedHashMap<>();
-        for (PlayerFX p : users) {
-            if (p.getId() != null) deduplicated.putIfAbsent(p.getId(), p);
-        }
-
-        return deduplicated.values().stream()
-                .filter(p -> !p.getId().equals(currentPlayerId))
-                .toList();
-    }
-
-    private boolean waitUntilLookupMayContinue(boolean logManualPause) {
-        try {
-            synchronized (pauseLock) {
-                while (isPaused) {
-                    if (logManualPause) {
-                        updateSmurfVillageLogTextArea("\n[paused] Waiting for resume.\n");
-                    }
-                    pauseLock.wait();
-                }
-            }
-
-            synchronized (thresholdPromptLock) {
-                while (thresholdPromptOpen) {
-                    thresholdPromptLock.wait();
-                }
-            }
-
-            return !cancelRequestedByUser;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-    }
-
-    private ThresholdDecision resolveThresholdDecision(String value, String property, String displayAttr,
-                                                       List<PlayerFX> otherAccounts, PlayerFX currentPlayer) {
-        try {
-            synchronized (thresholdPromptLock) {
-                while (thresholdPromptOpen) {
-                    thresholdPromptLock.wait();
-                }
-                thresholdPromptOpen = true;
-            }
-
-            boolean decided = false;
-            while (!decided && !cancelRequestedByUser) {
-                CountDownLatch latch = new CountDownLatch(1);
-                AtomicReference<ThresholdDecision> choice = new AtomicReference<>(ThresholdDecision.CONTINUE);
-                AtomicReference<Boolean> showAccounts = new AtomicReference<>(false);
-
-                Platform.runLater(() -> {
+        @Override
+        public SmurfVillageLookup.ThresholdChoice askThreshold(String displayName, String value, int threshold)
+                throws InterruptedException {
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<SmurfVillageLookup.ThresholdChoice> choice =
+                    new AtomicReference<>(SmurfVillageLookup.ThresholdChoice.CONTINUE);
+            Platform.runLater(() -> {
+                try {
                     Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
                     alert.setTitle("Threshold Exceeded");
                     alert.setHeaderText(String.format("[%s] = [%s]%nReturned more than %d results",
-                            displayAttr, value, smurfLookupSettings.threshold()));
+                            displayName, value, threshold));
                     alert.setContentText("How do you want to handle this value?");
 
                     ButtonType addToExclude = new ButtonType("Add to exclusion list and skip");
@@ -2079,174 +1542,39 @@ public class UserManagementController implements Controller<SplitPane> {
                     ButtonType cancelProcess = new ButtonType("Cancel Process", ButtonBar.ButtonData.CANCEL_CLOSE);
 
                     alert.getButtonTypes().setAll(addToExclude, continueBtn, continueAlwaysBtn, showAccountsButton, cancelProcess);
-                    Optional<ButtonType> result = alert.showAndWait();
-
-                    if (result.isPresent()) {
-                        if (result.get() == addToExclude) {
-                            choice.set(ThresholdDecision.EXCLUDE);
-                        } else if (result.get() == continueBtn) {
-                            choice.set(ThresholdDecision.CONTINUE);
-                        } else if (result.get() == continueAlwaysBtn) {
-                            choice.set(ThresholdDecision.CONTINUE_ALWAYS);
-                        } else if (result.get() == showAccountsButton) {
-                            showAccounts.set(true);
+                    alert.showAndWait().ifPresent(result -> {
+                        if (result == addToExclude) {
+                            choice.set(SmurfVillageLookup.ThresholdChoice.EXCLUDE);
+                        } else if (result == continueBtn) {
+                            choice.set(SmurfVillageLookup.ThresholdChoice.CONTINUE);
+                        } else if (result == continueAlwaysBtn) {
+                            choice.set(SmurfVillageLookup.ThresholdChoice.CONTINUE_ALWAYS);
+                        } else if (result == showAccountsButton) {
+                            choice.set(SmurfVillageLookup.ThresholdChoice.SHOW_ACCOUNTS);
                         } else {
-                            choice.set(ThresholdDecision.CANCEL);
+                            choice.set(SmurfVillageLookup.ThresholdChoice.CANCEL);
                         }
-                    }
+                    });
+                } finally {
                     latch.countDown();
-                });
-
-                latch.await();
-
-                if (showAccounts.get()) {
-                    CountDownLatch showLatch = new CountDownLatch(1);
-                    AtomicInteger fetchedAccountCount = new AtomicInteger(otherAccounts.size());
-                    Platform.runLater(() -> showUserDetailsWindow(
-                            () -> findOtherAccounts(
-                                    userService.findUsersByAttribute(
-                                            property,
-                                            value,
-                                            Integer.MAX_VALUE,
-                                            smurfLookupWorkerCount,
-                                            fetchedAccountCount::set),
-                                    currentPlayer),
-                            displayAttr,
-                            value,
-                            fetchedAccountCount,
-                            showLatch));
-                    showLatch.await();
-                    continue;
                 }
-
-                return choice.get();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return ThresholdDecision.CANCEL;
-        } finally {
-            synchronized (thresholdPromptLock) {
-                thresholdPromptOpen = false;
-                thresholdPromptLock.notifyAll();
-            }
+            });
+            latch.await();
+            return choice.get();
         }
 
-        return ThresholdDecision.CANCEL;
-    }
-
-    private enum ThresholdDecision {
-        CONTINUE,
-        CONTINUE_ALWAYS,
-        EXCLUDE,
-        CANCEL
-    }
-
-    private static String autoContinueThresholdKey(String property, String value) {
-        return property + " " + value;
-    }
-
-    private boolean isAutoContinueThreshold(String property, String value) {
-        return autoContinueThresholdKeys.contains(autoContinueThresholdKey(property, value));
-    }
-
-    private void loadAutoContinueThresholdValues() {
-        try {
-            if (AUTO_CONTINUE_THRESHOLD_FILE.exists() && AUTO_CONTINUE_THRESHOLD_FILE.length() > 0) {
-                TypeReference<List<Map<String, String>>> typeRef = new TypeReference<>() {};
-                List<Map<String, String>> entries =
-                        AUTO_CONTINUE_OBJECT_MAPPER.readValue(AUTO_CONTINUE_THRESHOLD_FILE, typeRef);
-                entries.forEach(entry ->
-                        autoContinueThresholdKeys.add(autoContinueThresholdKey(entry.get("property"), entry.get("value"))));
-            }
-        } catch (IOException e) {
-            log.error("Failed to load auto-continue threshold values", e);
-        }
-    }
-
-    private void saveAutoContinueThresholdValue(String property, String value) {
-        if (!autoContinueThresholdKeys.add(autoContinueThresholdKey(property, value))) {
-            return;
-        }
-        CompletableFuture.runAsync(() -> {
-            synchronized (AUTO_CONTINUE_THRESHOLD_FILE) {
-                try {
-                    List<Map<String, String>> entries = new ArrayList<>();
-                    for (String key : autoContinueThresholdKeys) {
-                        int separatorIndex = key.indexOf(' ');
-                        Map<String, String> entry = new LinkedHashMap<>();
-                        entry.put("property", key.substring(0, separatorIndex));
-                        entry.put("value", key.substring(separatorIndex + 1));
-                        entries.add(entry);
-                    }
-                    AUTO_CONTINUE_THRESHOLD_FILE.getParentFile().mkdirs();
-                    AUTO_CONTINUE_OBJECT_MAPPER.writeValue(AUTO_CONTINUE_THRESHOLD_FILE, entries);
-                } catch (IOException e) {
-                    log.error("Failed to save auto-continue threshold values", e);
-                }
-            }
-        });
-    }
-
-    private String formatLookupHeader(String displayAttr, Collection<String> values) {
-        List<String> orderedValues = new ArrayList<>(values);
-        if (orderedValues.size() <= 3) {
-            return String.format("\n[%s]  %s", displayAttr, String.join("|", orderedValues));
+        @Override
+        public void showRelatedAccounts(Supplier<List<PlayerFX>> loader, String displayName, String value,
+                                        AtomicInteger loadedCount) throws InterruptedException {
+            CountDownLatch closedLatch = new CountDownLatch(1);
+            Platform.runLater(() -> showUserDetailsWindow(loader, displayName, value, loadedCount, closedLatch));
+            closedLatch.await();
         }
 
-        return String.format("\n[%s]  %d values queried", displayAttr, orderedValues.size());
-    }
-
-    private List<String> getMatchingAttributeValues(PlayerFX player, String property, Collection<String> queriedValues) {
-        Set<String> playerValues = getPlayerAttributeValues(player, property);
-        if (playerValues.isEmpty()) {
-            return List.of();
+        @Override
+        public void saveExcludedItem(Map<String, Object> excludedItem) {
+            excludedHardwareItemsController.saveExcludedItem(excludedItem);
         }
-
-        return queriedValues.stream()
-                .filter(playerValues::contains)
-                .distinct()
-                .toList();
-    }
-
-    private Set<String> getPlayerAttributeValues(PlayerFX player, String property) {
-        if (player == null || property == null || property.isBlank()) {
-            return Set.of();
-        }
-
-        Set<String> values = new LinkedHashSet<>();
-        if ("recentIpAddress".equals(property)) {
-            addIfNotBlank(values, player.getRecentIpAddress());
-            return values;
-        }
-
-        for (UniqueIdAssignmentFx assignment : player.getUniqueIdAssignments()) {
-            UniqueIdFx uniqueId = assignment.getUniqueId();
-            if (uniqueId == null) {
-                continue;
-            }
-
-            switch (property) {
-                case "uniqueIdAssignments.uniqueId.uuid" -> addIfNotBlank(values, uniqueId.getUuid());
-                case "uniqueIdAssignments.uniqueId.hash" -> addIfNotBlank(values, uniqueId.getHash());
-                case "uniqueIdAssignments.uniqueId.memorySerialNumber" -> addIfNotBlank(values, uniqueId.getMemorySerialNumber());
-                case "uniqueIdAssignments.uniqueId.volumeSerialNumber" -> addIfNotBlank(values, uniqueId.getVolumeSerialNumber());
-                case "uniqueIdAssignments.uniqueId.serialNumber" -> addIfNotBlank(values, uniqueId.getSerialNumber());
-                case "uniqueIdAssignments.uniqueId.deviceId" -> addIfNotBlank(values, uniqueId.getDeviceId());
-                case "uniqueIdAssignments.uniqueId.name" -> addIfNotBlank(values, uniqueId.getName());
-                case "uniqueIdAssignments.uniqueId.processorId" -> addIfNotBlank(values, uniqueId.getProcessorId());
-                case "uniqueIdAssignments.uniqueId.manufacturer" -> addIfNotBlank(values, uniqueId.getManufacturer());
-                case "uniqueIdAssignments.uniqueId.SMBIOSBIOSVersion" -> addIfNotBlank(values, uniqueId.getSMBIOSBIOSVersion());
-                default -> {
-                    return Set.of();
-                }
-            }
-        }
-
-        return values;
-    }
-
-    private void showUserDetailsWindow(List<PlayerFX> users) {
-        showUserDetailsWindowContent(users, null);
     }
 
     private void showUserDetailsWindow(Supplier<List<PlayerFX>> usersLoader, String displayAttr, String value,
@@ -2421,16 +1749,6 @@ public class UserManagementController implements Controller<SplitPane> {
 
     /** Ids of user-table rows added by Smurf Village with the lean lookup data; loaded in full on selection. */
     private final Set<String> leanPlayerIds = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedUsers = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedUuids = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedHashes = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedIps = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedMemorySerialNumbers = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedVolumeSerialNumbers = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedSerialNumbers = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedProcessorIds = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedCpuNames = ConcurrentHashMap.newKeySet();
-    private Set<String> alreadyCheckedManufacturers = ConcurrentHashMap.newKeySet();
 
     void setStatusWorking() {
         statusLabelSmurfVillageLookup.setStyle("-fx-background-color: orange; -fx-text-fill: black; -fx-background-radius: 1;");
@@ -2444,172 +1762,7 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     public void onSmurfVillageLookup(String playerID) {
-        onSmurfVillageLookup(playerID, null);
-    }
-
-    /**
-     * @param knownPlayer the account if the caller already holds it with its hardware ids, so it is not
-     *                    fetched again; {@code null} to fetch it
-     */
-    private void onSmurfVillageLookup(String playerID, PlayerFX knownPlayer) {
-        String lookupOutput = captureLookupOutput(() -> runSingleSmurfLookup(playerID, knownPlayer));
-        if (!lookupOutput.isEmpty()) {
-            updateSmurfVillageLogTextArea(lookupOutput);
-        }
-    }
-
-    private void runSingleSmurfLookup(String playerID, PlayerFX knownPlayer) {
-        if (cancelRequestedByUser) {
-            updateSmurfVillageLogTextArea("\n[cancelled] Process canceled before starting lookup.\n");
-            return;
-        }
-
-        String checkingHeader = String.format("\n== Checking PlayerID: %s ==", playerID);
-        updateSmurfVillageLogTextArea(checkingHeader);
-        Platform.runLater(() -> statusTextFieldProcessingPlayerID.setText(playerID));
-
-        if (!alreadyCheckedUsers.add(playerID)) {
-            if (!smurfLookupSettings.suppressCleanOutput()) {
-                updateSmurfVillageLogTextArea("\n[skip] already checked account: " + playerID);
-            }
-            return;
-        }
-
-        // Retrieve property mappings
-        String propertyId = searchUserPropertyMapping.get("User ID");
-        String propertyUUID = searchUserPropertyMapping.get("UUID");
-        String propertyHash = searchUserPropertyMapping.get("Hash");
-        String propertyIP = searchUserPropertyMapping.get("IP Address");
-        String propertyMemorySerialNumber = searchUserPropertyMapping.get("Memory Serial Number");
-        String propertyVolumeSerialNumber = searchUserPropertyMapping.get("Volume Serial Number");
-        String propertySerialNumber = searchUserPropertyMapping.get("Serial Number");
-        String propertyProcessorId = searchUserPropertyMapping.get("Processor ID");
-        String propertyCPUName = searchUserPropertyMapping.get("CPU Name");
-        String propertyManufacturer = searchUserPropertyMapping.get("Manufacturer");
-
-        // Fetch player data (unless the caller already has it) and extract hardware attributes
-        List<PlayerFX> userFoundList;
-        if (knownPlayer != null && playerID.equals(knownPlayer.getId())) {
-            userFoundList = List.of(knownPlayer);
-        } else {
-            if (!waitUntilLookupMayContinue(false)) {
-                return;
-            }
-            userFoundList = userService.findUsersForSmurfLookup(propertyId, List.of(playerID), Integer.MAX_VALUE);
-        }
-        PlayerFX currentPlayer = userFoundList.isEmpty() ? null : userFoundList.getFirst();
-
-        // Load excluded items once for the entire attribute scan
-        List<Map<String, Object>> excludedItems = loadExcludedItemsFromJson();
-
-        Set<String> uuids = new HashSet<>();
-        Set<String> hashes = new HashSet<>();
-        Set<String> ips = new HashSet<>();
-        Set<String> memorySerialNumbers = new HashSet<>();
-        Set<String> volumeSerialNumbers = new HashSet<>();
-        Set<String> serialNumbers = new HashSet<>();
-        Set<String> processorIds = new HashSet<>();
-        Set<String> cpuNames = new HashSet<>();
-        Set<String> manufacturers = new HashSet<>();
-
-        for (PlayerFX user : userFoundList) {
-            if (smurfLookupSettings.includeIP()) addIfNotBlank(ips, user.getRecentIpAddress());
-            for (var item : user.getUniqueIdAssignments()) {
-                var uid = item.getUniqueId();
-                if (uid == null) continue;
-                if (smurfLookupSettings.includeCpuName())       addIfNotBlank(cpuNames, uid.getName());
-                if (smurfLookupSettings.includeUUID())          addIfNotBlank(uuids, uid.getUuid());
-                if (smurfLookupSettings.includeHash())          addIfNotBlank(hashes, uid.getHash());
-                if (smurfLookupSettings.includeMemorySerial())  addIfNotBlank(memorySerialNumbers, uid.getMemorySerialNumber());
-                if (smurfLookupSettings.includeVolumeSerial())  addIfNotBlank(volumeSerialNumbers, uid.getVolumeSerialNumber());
-                if (smurfLookupSettings.includeSerial())        addIfNotBlank(serialNumbers, uid.getSerialNumber());
-                if (smurfLookupSettings.includeProcessorId())   addIfNotBlank(processorIds, uid.getProcessorId());
-                if (smurfLookupSettings.includeManufacturer())  addIfNotBlank(manufacturers, uid.getManufacturer());
-            }
-        }
-
-        // Related accounts as returned by the attribute lookups; they already carry their hardware ids,
-        // so the recursive check below does not fetch them again.
-        Map<String, PlayerFX> accountsWithSharedAttributes = new LinkedHashMap<>();
-
-        // Attribute metadata helper
-        class AttributeSet {
-            Set<String> set;
-            String property;
-            Set<String> alreadyCheckedSet;
-            String type;
-
-            AttributeSet(Set<String> set, String property, Set<String> alreadyCheckedSet, String type) {
-                this.set = set;
-                this.property = property;
-                this.alreadyCheckedSet = alreadyCheckedSet;
-                this.type = type;
-            }
-        }
-
-        List<AttributeSet> attributeSets = List.of(
-                new AttributeSet(uuids, propertyUUID, alreadyCheckedUuids, "uuid"),
-                new AttributeSet(hashes, propertyHash, alreadyCheckedHashes, "hash"),
-                new AttributeSet(ips, propertyIP, alreadyCheckedIps, "ip"),
-                new AttributeSet(memorySerialNumbers, propertyMemorySerialNumber, alreadyCheckedMemorySerialNumbers, "memorySerialNumber"),
-                new AttributeSet(volumeSerialNumbers, propertyVolumeSerialNumber, alreadyCheckedVolumeSerialNumbers, "volumeSerialNumber"),
-                new AttributeSet(serialNumbers, propertySerialNumber, alreadyCheckedSerialNumbers, "serialNumber"),
-                new AttributeSet(processorIds, propertyProcessorId, alreadyCheckedProcessorIds, "processorId"),
-                new AttributeSet(cpuNames, propertyCPUName, alreadyCheckedCpuNames, "cpu"),
-                new AttributeSet(manufacturers, propertyManufacturer, alreadyCheckedManufacturers, "manufacturer")
-        );
-
-        Map<String, Set<String>> valuesByProperty = new LinkedHashMap<>();
-        Map<String, String> typeByProperty = new LinkedHashMap<>();
-        for (AttributeSet attr : attributeSets) {
-            Set<String> toProcess = filterLookupValues(attr.set, attr.property, attr.alreadyCheckedSet, attr.type, excludedItems);
-            if (!toProcess.isEmpty()) {
-                valuesByProperty.put(attr.property, toProcess);
-                typeByProperty.put(attr.property, attr.type);
-            }
-        }
-
-        if (cancelRequestedByUser) {
-            updateSmurfVillageLogTextArea("\n[cancelled] Process canceled during attribute scanning.\n");
-            return;
-        }
-        lookupAttributes(valuesByProperty, typeByProperty, accountsWithSharedAttributes, currentPlayer, excludedItems);
-
-        if (cancelRequestedByUser) {
-            updateSmurfVillageLogTextArea("\n[cancelled] Process canceled before recursion.\n");
-            return;
-        }
-
-        if (!accountsWithSharedAttributes.isEmpty()) {
-            updateSmurfVillageLogTextArea("\n" + playerID + " → related: " + new ArrayList<>(accountsWithSharedAttributes.keySet()) + "\n");
-        } else if (!smurfLookupSettings.suppressCleanOutput()) {
-            updateSmurfVillageLogTextArea("\n→ no related accounts\n");
-        }
-
-        if (smurfLookupSettings.catchFirstLayerOnly()) {
-            log.trace("Smurf tracing is disabled.");
-            return;
-        }
-
-        for (Map.Entry<String, PlayerFX> related : accountsWithSharedAttributes.entrySet()) {
-            if (cancelRequestedByUser) {
-                updateSmurfVillageLogTextArea("\n[cancelled] Process canceled during recursive lookup.\n");
-                return;
-            }
-            runSingleSmurfLookup(related.getKey(), related.getValue());
-        }
-    }
-
-    private static void addIfNotBlank(Set<String> set, String value) {
-        if (value != null && !value.isBlank()) set.add(value);
-    }
-
-    private boolean isUserCancellation(Throwable throwable) {
-        if (!cancelRequestedByUser && !Thread.currentThread().isInterrupted()) return false;
-        for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
-            if (cause instanceof InterruptedException) return true;
-        }
-        return Thread.currentThread().isInterrupted() || cancelRequestedByUser;
+        smurfVillageLookup.lookup(playerID, null);
     }
 
     /** Adds a Smurf Village result to the user table; it carries only the lean lookup data until selected. */
@@ -2675,27 +1828,20 @@ public class UserManagementController implements Controller<SplitPane> {
                 catchFirstLayerSmurfsOnlyCheckBox.isSelected());
     }
 
-    private void captureSmurfCheckSettings(boolean forceEnableAllSettings) {
+    /** Hands the lookup a snapshot of the settings, so its worker threads never read live JavaFX nodes. */
+    private SmurfLookupSettings captureSmurfCheckSettings(boolean forceEnableAllSettings) {
         SmurfLookupSettings settings = readSmurfLookupSettingsFromUi();
-        smurfLookupSettings = forceEnableAllSettings ? settings.withAllLookupIdentifiersEnabled() : settings;
-        smurfLookupWorkerCount = readBulkSmurfLookupParallelism();
+        if (forceEnableAllSettings) {
+            settings = settings.withAllLookupIdentifiersEnabled();
+        }
+        smurfVillageLookup.configure(settings, readBulkSmurfLookupParallelism());
+        return settings;
     }
 
     private void resetPreviousStateSmurfVillageLookup() {
-        alreadyCheckedUsers.clear();
-        alreadyCheckedUuids.clear();
-        alreadyCheckedHashes.clear();
-        alreadyCheckedIps.clear();
-        alreadyCheckedMemorySerialNumbers.clear();
-        alreadyCheckedVolumeSerialNumbers.clear();
-        alreadyCheckedSerialNumbers.clear();
-        alreadyCheckedProcessorIds.clear();
-        alreadyCheckedCpuNames.clear();
-        alreadyCheckedManufacturers.clear();
+        smurfVillageLookup.reset();
         statusTextFieldProcessingPlayerID.setText("Status");
         statusTextFieldProcessingItem.setText("Detailed Status Information");
-        logOutput.setLength(0);
-        isPaused = false;
     }
 
     public void onLookupSmurfVillage() {
@@ -2721,10 +1867,8 @@ public class UserManagementController implements Controller<SplitPane> {
         Task<Void> task = new Task<>() {
             @Override
             protected Void call() {
-                isStopped = false;
+                smurfVillageLookup.clearStopRequest();
                 smurfOutputTextArea.setText("");
-                logOutput.setLength(0);
-                cancelRequestedByUser = false;
                 String lookupInput = smurfVillageLookupTextField.getText().trim();
 
                 try {
@@ -2768,7 +1912,7 @@ public class UserManagementController implements Controller<SplitPane> {
                     onSmurfVillageLookup(userID);
 
                 } catch (Exception e) {
-                    if (isUserCancellation(e)) return null;
+                    if (smurfVillageLookup.isUserCancellation(e)) return null;
                     Platform.runLater(() ->
                             smurfOutputTextArea.appendText("Error: " + e.getMessage() + "\n")
                     );
@@ -2813,18 +1957,6 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     public void updateSmurfVillageLogTextArea(String... texts) {
-        StringBuilder bufferedOutput = bulkLookupLogBuffer.get();
-        if (bufferedOutput != null) {
-            if (texts != null) {
-                for (String text : texts) {
-                    if (text != null) {
-                        bufferedOutput.append(text);
-                    }
-                }
-            }
-            return;
-        }
-
         Platform.runLater(() -> {
             try {
                 if (texts != null) {
@@ -2840,16 +1972,6 @@ public class UserManagementController implements Controller<SplitPane> {
                 log.error("RuntimeException in updateSmurfVillageLogTextArea: {}", e.getMessage(), e);
             }
         });
-    }
-
-    private String drainBulkLookupLogBuffer() {
-        StringBuilder bufferedOutput = bulkLookupLogBuffer.get();
-        bulkLookupLogBuffer.remove();
-        if (bufferedOutput == null || bufferedOutput.isEmpty()) {
-            return "";
-        }
-
-        return bufferedOutput.toString();
     }
 
     @FXML
@@ -3008,8 +2130,8 @@ public class UserManagementController implements Controller<SplitPane> {
             return;
         }
 
-        captureSmurfCheckSettings(false);
-        smurfLookupSettings = smurfLookupSettings.withSuppressCleanOutput(true);
+        SmurfLookupSettings settings = captureSmurfCheckSettings(false);
+        smurfVillageLookup.configure(settings.withSuppressCleanOutput(true), readBulkSmurfLookupParallelism());
         clearUserSearchResults();
         resetPreviousStateSmurfVillageLookup();
         smurfOutputTextArea.setText("");
@@ -3024,8 +2146,7 @@ public class UserManagementController implements Controller<SplitPane> {
 
             @Override
             protected Void call() {
-                cancelRequestedByUser = false;
-                isStopped = false;
+                smurfVillageLookup.clearStopRequest();
 
                 List<PlayerFX> accounts = userService.findLatestRegistrations();
 
@@ -3039,24 +2160,8 @@ public class UserManagementController implements Controller<SplitPane> {
                 log.debug("Cutoff date: {}", cutoff);
 
                 for (PlayerFX account : accounts) {
-                    if (isStopped) {
-                        isStopped = false;
-                        break;
-                    }
-
-                    // Honour pause between accounts so the UI responds instantly
-                    synchronized (pauseLock) {
-                        while (isPaused && !isStopped) {
-                            try {
-                                pauseLock.wait();
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                isStopped = true;
-                            }
-                        }
-                    }
-                    if (isStopped) {
-                        isStopped = false;
+                    // Honour pause and stop between accounts so the UI responds instantly
+                    if (!smurfVillageLookup.mayContinueWithNextAccount()) {
                         break;
                     }
 
@@ -3073,7 +2178,7 @@ public class UserManagementController implements Controller<SplitPane> {
                         continue;
                     }
 
-                    onSmurfVillageLookup(account.getId(), account);
+                    smurfVillageLookup.lookup(account.getId(), account);
                     count++;
 
                     final int currentCount = count;
