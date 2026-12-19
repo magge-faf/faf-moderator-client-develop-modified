@@ -80,7 +80,7 @@
                         text="Search Forum Offender"/>
 
                 <Separator minHeight="5"/>
-                <Label text="Stats (loaded)" style="-fx-font-weight: bold;"/>
+                <Label fx:id="reportStatsTitleLabel" text="Stats (not loaded)" style="-fx-font-weight: bold;" wrapText="true" maxWidth="150"/>
                 <GridPane fx:id="reportStatsGrid" hgap="10" vgap="2" minWidth="150" maxWidth="150"/>
             </VBox>
         </ScrollPane>

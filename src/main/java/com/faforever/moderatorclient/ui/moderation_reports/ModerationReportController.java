@@ -169,6 +169,8 @@ public class ModerationReportController implements Controller<Region> {
     public Button createReportForumReporterButton;
     public Button createReportForumOffenderButton;
     public GridPane reportStatsGrid;
+    /** Says whether the stats cover every report or only the first page while the rest still load. */
+    public Label reportStatsTitleLabel;
     /** Coalesces list changes: loading adds reports one by one, the stats are counted once per batch. */
     private final java.util.concurrent.atomic.AtomicBoolean reportStatsUpdatePending = new java.util.concurrent.atomic.AtomicBoolean();
     public TableColumn lastActivity;
@@ -2177,10 +2179,12 @@ public class ModerationReportController implements Controller<Region> {
         int batchSize = 2;
 
         activeApiRequests.incrementAndGet();
+        setReportStatsTitle("Stats (loading…)");
 
         // Step 1: Load initial reports quickly
         moderationReportService.getPageOfReports(1, initialPageSize).thenAccept(reportFxes -> {
             Platform.runLater(() -> {
+                setReportStatsTitle("Stats (partial: first " + reportFxes.size() + ", loading rest…)");
                 itemList.setAll(reportFxes);
                 showInTableRepeatedOffenders(reportFxes);
                 totalReportsLoaded.set(reportFxes.size());
@@ -2199,6 +2203,7 @@ public class ModerationReportController implements Controller<Region> {
                         processStatisticsModerator(allReports);
                         showInTableRepeatedOffenders(allReports);
                         totalReportsLoaded.set(allReports.size());
+                        setReportStatsTitle("Stats (all loaded)");
                         log.debug("All reports loaded. Total count: {}", allReports.size());
 
                         if (previousSelectionId != null) {
@@ -2213,6 +2218,7 @@ public class ModerationReportController implements Controller<Region> {
                     }))
                     .exceptionally(throwable -> {
                         log.error("Error loading all reports", throwable);
+                        Platform.runLater(() -> setReportStatsTitle("Stats (partial: loading the rest failed)"));
                         return null;
                     })
                     .whenComplete((result, throwable) -> {
@@ -2225,8 +2231,15 @@ public class ModerationReportController implements Controller<Region> {
 
         }).exceptionally(throwable -> {
             log.error("Error loading initial reports", throwable);
+            Platform.runLater(() -> setReportStatsTitle("Stats (loading failed)"));
             return null;
         });
+    }
+
+    private void setReportStatsTitle(String title) {
+        if (reportStatsTitleLabel != null) {
+            reportStatsTitleLabel.setText(title);
+        }
     }
 
     private final ObservableList<ModerationReportFX> cachedReports = FXCollections.observableArrayList();
