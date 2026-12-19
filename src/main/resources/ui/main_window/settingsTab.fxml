@@ -106,16 +106,6 @@
                     </HBox>
                     <Label fx:id="replayPauseModStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
                 </VBox>
-
-                <VBox spacing="10" styleClass="settings-section">
-                    <Label styleClass="settings-section-title" text="Debug"/>
-                    <Label styleClass="settings-help" wrapText="true"
-                           text="Shows every 'New' badge again, as on first start, including ones you clicked away."/>
-                    <HBox spacing="8" styleClass="settings-action-row">
-                        <Button mnemonicParsing="false" onAction="#onResetNewFeatureBadges" text="Reset New Badges"/>
-                    </HBox>
-                    <Label fx:id="newFeatureBadgesStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
-                </VBox>
                 </VBox>
 
                 <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="1" GridPane.rowIndex="1">
@@ -132,12 +122,6 @@
                 </VBox>
 
                 <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="2" GridPane.columnSpan="2">
-                    <Label styleClass="settings-section-title" text="IRC"/>
-                    <Label styleClass="settings-help" text="Advanced IRC diagnostics." wrapText="true"/>
-                    <CheckBox fx:id="ircDebugTrafficCheckBox" mnemonicParsing="false" text="Debug raw IRC traffic"/>
-                </VBox>
-
-                <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="3" GridPane.columnSpan="2">
                     <Label styleClass="settings-section-title" text="Additional Settings"/>
                     <Label styleClass="settings-help" text="Open the settings pages for Reports or User Management." wrapText="true"/>
                     <FlowPane hgap="8" vgap="8" styleClass="settings-button-wrap">
@@ -150,7 +134,7 @@
                     </FlowPane>
                 </VBox>
 
-                <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="4" GridPane.columnSpan="2">
+                <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="3" GridPane.columnSpan="2">
                     <Label styleClass="settings-section-title" text="Config Backups"/>
                     <Label styleClass="settings-help" text="Automatic backups use 10 rotating slots. Manual backups are timestamped and do not overwrite those slots." wrapText="true"/>
                     <CheckBox fx:id="automaticConfigurationBackupsOnExitCheckBox" mnemonicParsing="false"
@@ -179,12 +163,11 @@
                     <HBox spacing="8" styleClass="settings-action-row">
                         <Button mnemonicParsing="false" onAction="#onOpenUpdaterDataFolder" text="Open Updater Folder"/>
                         <Button mnemonicParsing="false" onAction="#onPurgeUpdaterDataFolder" text="Purge Updater Folder"/>
-                        <Button mnemonicParsing="false" onAction="#onDebugUpdateWindow" text="Debug Update Window"/>
                     </HBox>
                     <Label fx:id="updaterDataFolderStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
                 </VBox>
 
-                <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="5" GridPane.columnSpan="2">
+                <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="4" GridPane.columnSpan="2">
                     <Label styleClass="settings-section-title" text="Browser"/>
                     <GridPane hgap="10" vgap="8">
                         <columnConstraints>
@@ -203,6 +186,20 @@
                             </items>
                         </ComboBox>
                     </GridPane>
+                </VBox>
+
+                <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="5" GridPane.columnSpan="2">
+                    <Label styleClass="settings-section-title" text="Debug"/>
+                    <Label styleClass="settings-help" wrapText="true"
+                           text="Diagnostics and resets for troubleshooting. Not needed for normal moderation work."/>
+                    <CheckBox fx:id="ircDebugTrafficCheckBox" mnemonicParsing="false" text="Debug raw IRC traffic"/>
+                    <Label styleClass="settings-help" wrapText="true"
+                           text="Reset New Badges shows every 'New' badge again, as on first start, including ones you clicked away."/>
+                    <HBox spacing="8" styleClass="settings-action-row">
+                        <Button mnemonicParsing="false" onAction="#onResetNewFeatureBadges" text="Reset New Badges"/>
+                        <Button mnemonicParsing="false" onAction="#onDebugUpdateWindow" text="Debug Update Window"/>
+                    </HBox>
+                    <Label fx:id="debugStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
                 </VBox>
             </GridPane>
 

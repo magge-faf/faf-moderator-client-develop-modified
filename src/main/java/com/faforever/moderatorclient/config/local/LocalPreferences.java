@@ -573,7 +573,7 @@ public class LocalPreferences {
         String smurfVillageLookupTextField = "";
         String smurfOutputTextArea = "";
         String daysToCheckRecentAccountsTextField = "1";
-        String bulkSmurfLookupWorkerCountTextField = "4";
+        String bulkSmurfLookupWorkerCountTextField = "3";
         String desyncCheckGamesCountField = "25";
         // Days of history for game analysis; blank loads all games
         String ratingCheckDaysField = "365";

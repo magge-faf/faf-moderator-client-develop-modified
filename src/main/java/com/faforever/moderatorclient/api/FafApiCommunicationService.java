@@ -357,10 +357,11 @@ public class FafApiCommunicationService {
         List<T> result = new LinkedList<>();
         int page = 1;
         List<T> current;
+        // One page size for every page: the server places page n at (n - 1) * size, so a smaller last page
+        // would start inside rows already fetched. The surplus of the last page is truncated below.
+        int pageSize = Math.min(environmentProperties.getMaxPageSize(), count);
 
         while (result.size() < count) {
-            int remainingCount = count - result.size();
-            int pageSize = Math.min(environmentProperties.getMaxPageSize(), remainingCount);
             current = getPage(clazz, routeBuilder, pageSize, page++, params);
             result.addAll(current);
 

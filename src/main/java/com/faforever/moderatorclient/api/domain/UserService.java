@@ -16,6 +16,8 @@ import com.faforever.moderatorclient.mapstruct.PlayerMapper;
 import com.faforever.moderatorclient.mapstruct.TeamkillMapper;
 import com.faforever.moderatorclient.mapstruct.UserNoteMapper;
 import com.faforever.moderatorclient.ui.domain.*;
+import com.github.rutledgepaulv.qbuilders.builders.QBuilder;
+import com.github.rutledgepaulv.qbuilders.conditions.Condition;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 import org.springframework.stereotype.Service;
@@ -24,7 +26,9 @@ import org.springframework.util.LinkedMultiValueMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -73,6 +77,63 @@ public class UserService {
                 .addInclude(variablePrefix + "bans.revokeAuthor");
     }
 
+    /**
+     * Only what Smurf Village reads and the user table shows: hardware ids, bans (for ban state) and account
+     * links. Name history, avatars and ban authors are left out; the user tab loads them when a row is selected.
+     */
+    private <T extends ElideEntity> ElideNavigatorOnCollection<T> addSmurfLookupIncludes(@NotNull ElideNavigatorOnCollection<T> builder) {
+        return builder
+                .addInclude("uniqueIdAssignments")
+                .addInclude("uniqueIdAssignments.uniqueId")
+                .addInclude("accountLinks")
+                .addInclude("bans");
+    }
+
+    /**
+     * Smurf Village lookup: players whose {@code attribute} equals any of {@code values}, with the lean
+     * {@link #addSmurfLookupIncludes} set. At most {@code maxResults}; {@link Integer#MAX_VALUE} loads all pages.
+     */
+    public List<PlayerFX> findUsersForSmurfLookup(@NotNull String attribute, @NotNull Collection<String> values, int maxResults) {
+        return findUsersForSmurfLookupAnyOf(Map.of(attribute, values), maxResults);
+    }
+
+    /**
+     * Smurf Village lookup in one request: players matching any attribute value of any attribute in
+     * {@code valuesByAttribute} (OR across attributes). Callers work out which attribute matched from the
+     * returned players' own hardware ids.
+     */
+    public List<PlayerFX> findUsersForSmurfLookupAnyOf(@NotNull Map<String, ? extends Collection<String>> valuesByAttribute, int maxResults) {
+        if (maxResults <= 0) return Collections.emptyList();
+        Condition<?> filter = anyOf(valuesByAttribute);
+        if (filter == null) return Collections.emptyList();
+        log.debug("Smurf lookup over {} attribute(s)", valuesByAttribute.size());
+        ElideNavigatorOnCollection<Player> navigator = addSmurfLookupIncludes(ElideNavigator.of(Player.class)
+                .collection()
+                .setFilter(filter));
+        List<Player> players = maxResults == Integer.MAX_VALUE
+                ? fafApi.getAll(Player.class, navigator)
+                : fafApi.getMany(Player.class, navigator, maxResults, Collections.emptyMap());
+        return playerMapper.mapToFx(players);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static Condition<?> anyOf(Map<String, ? extends Collection<String>> valuesByAttribute) {
+        List<Condition> conditions = new ArrayList<>();
+        valuesByAttribute.forEach((attribute, values) -> {
+            if (values != null && !values.isEmpty()) {
+                List<String> distinctValues = new ArrayList<>(new LinkedHashSet<>(values));
+                QBuilder builder = ElideNavigator.qBuilder();
+                conditions.add(distinctValues.size() == 1
+                        ? builder.string(attribute).eq(distinctValues.getFirst())
+                        : builder.string(attribute).in(distinctValues));
+            }
+        });
+        if (conditions.isEmpty()) return null;
+        if (conditions.size() == 1) return conditions.getFirst();
+        QBuilder builder = ElideNavigator.qBuilder();
+        return builder.or((List) conditions);
+    }
+
     public List<PlayerFX> findLatestRegistrations() {
         ElideNavigatorOnCollection<Player> navigator = ElideNavigator.of(Player.class)
                 .collection()
@@ -82,25 +143,6 @@ public class UserService {
 
         List<Player> allPlayers = fafApi.getPage(Player.class, navigator, environmentProperties.getMaxPageSize(), 1, Collections.emptyMap());
 
-        return playerMapper.mapToFx(allPlayers);
-    }
-
-    public List<PlayerFX> findUsersByAttributeIn(@NotNull String attribute, @NotNull Collection<String> values) {
-        return findUsersByAttributeIn(attribute, values, Integer.MAX_VALUE);
-    }
-
-    public List<PlayerFX> findUsersByAttributeIn(@NotNull String attribute, @NotNull Collection<String> values, int maxResults) {
-        if (values.isEmpty()) return Collections.emptyList();
-        if (maxResults <= 0) return Collections.emptyList();
-        if (values.size() == 1) return findUsersByAttribute(attribute, values.iterator().next(), maxResults);
-        log.debug("Batch-searching for players by attribute '{}' with {} values", attribute, values.size());
-        ElideNavigatorOnCollection<Player> navigator = ElideNavigator.of(Player.class)
-                .collection()
-                .setFilter(ElideNavigator.qBuilder().string(attribute).in(new ArrayList<>(values)));
-        addModeratorIncludes(navigator);
-        List<Player> allPlayers = maxResults == Integer.MAX_VALUE
-                ? fafApi.getAll(Player.class, navigator)
-                : fafApi.getMany(Player.class, navigator, maxResults, Collections.emptyMap());
         return playerMapper.mapToFx(allPlayers);
     }
 
@@ -118,9 +160,20 @@ public class UserService {
 
     public List<PlayerFX> findUsersByAttribute(@NotNull String attribute, @NotNull String pattern, int maxResults,
                                                int pageParallelism, IntConsumer loadedCountConsumer) {
+        return findUsersByAttribute(attribute, pattern, maxResults, pageParallelism, loadedCountConsumer, false);
+    }
+
+    /** Like {@link #findUsersByAttribute(String, String, int, int, IntConsumer)} with the lean Smurf Village includes. */
+    public List<PlayerFX> findUsersForSmurfLookup(@NotNull String attribute, @NotNull String pattern, int maxResults,
+                                                  int pageParallelism, IntConsumer loadedCountConsumer) {
+        return findUsersByAttribute(attribute, pattern, maxResults, pageParallelism, loadedCountConsumer, true);
+    }
+
+    private List<PlayerFX> findUsersByAttribute(String attribute, String pattern, int maxResults, int pageParallelism,
+                                                IntConsumer loadedCountConsumer, boolean smurfLookupIncludes) {
         if (maxResults <= 0) return Collections.emptyList();
         log.debug("Searching for player by attribute '{}' with pattern: {}", attribute, pattern);
-        ElideNavigatorOnCollection<Player> navigator = createFindUsersByAttributeNavigator(attribute, pattern);
+        ElideNavigatorOnCollection<Player> navigator = createFindUsersByAttributeNavigator(attribute, pattern, smurfLookupIncludes);
         int firstPageSize = Math.min(environmentProperties.getMaxPageSizeSmurfVillageLookup(), maxResults);
         List<Player> firstPage = fafApi.getFirstPageOnlyForFindUsersByAttribute(Player.class, navigator, firstPageSize);
         loadedCountConsumer.accept(firstPage.size());
@@ -130,21 +183,22 @@ public class UserService {
         }
 
         List<Player> allPlayers = new ArrayList<>(firstPage);
-        fetchRemainingAttributePages(attribute, pattern, firstPageSize, maxResults, pageParallelism, allPlayers, loadedCountConsumer);
+        fetchRemainingAttributePages(attribute, pattern, firstPageSize, maxResults, pageParallelism, allPlayers,
+                loadedCountConsumer, smurfLookupIncludes);
         return playerMapper.mapToFx(allPlayers);
     }
 
-    private ElideNavigatorOnCollection<Player> createFindUsersByAttributeNavigator(String attribute, String pattern) {
+    private ElideNavigatorOnCollection<Player> createFindUsersByAttributeNavigator(String attribute, String pattern,
+                                                                                  boolean smurfLookupIncludes) {
         ElideNavigatorOnCollection<Player> navigator = ElideNavigator.of(Player.class)
                 .collection()
                 .setFilter(ElideNavigator.qBuilder().string(attribute).eq(pattern));
-        addModeratorIncludes(navigator);
-        return navigator;
+        return smurfLookupIncludes ? addSmurfLookupIncludes(navigator) : addModeratorIncludes(navigator);
     }
 
     private void fetchRemainingAttributePages(String attribute, String pattern, int pageSize, int maxResults,
                                               int pageParallelism, List<Player> allPlayers,
-                                              IntConsumer loadedCountConsumer) {
+                                              IntConsumer loadedCountConsumer, boolean smurfLookupIncludes) {
         int normalizedParallelism = Math.max(1, pageParallelism);
         ExecutorService executor = Executors.newFixedThreadPool(normalizedParallelism, runnable -> {
             Thread thread = new Thread(runnable, "user-attribute-page-loader");
@@ -167,7 +221,7 @@ public class UserService {
                     int page = nextPage + i;
                     futures.add(executor.submit(() -> fafApi.getPage(
                             Player.class,
-                            createFindUsersByAttributeNavigator(attribute, pattern),
+                            createFindUsersByAttributeNavigator(attribute, pattern, smurfLookupIncludes),
                             pageSize,
                             page,
                             Collections.emptyMap())));

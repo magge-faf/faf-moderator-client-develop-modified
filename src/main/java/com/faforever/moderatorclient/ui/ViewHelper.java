@@ -98,7 +98,16 @@ public class ViewHelper {
     private static SmurfManagementController smurfManagementController;
 
     private static final java.util.Map<String, List<UserNoteFX>> noteCache = new ConcurrentHashMap<>();
+    /** Bumped when a user's notes change, so a load that started before the change cannot cache old notes. */
+    private static final java.util.Map<String, Long> noteVersions = new ConcurrentHashMap<>();
     private static final Set<String> noteLoadingInFlight = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Table property holding a {@code UnaryOperator<PlayerFX>} that returns the full account for a row (the row
+     * itself if it already is one) or {@code null} if it cannot be loaded. Called off the FX thread by actions
+     * that store a row, such as Add to Smurf Management. Tables without it store their rows as they are.
+     */
+    public static final String FULL_ACCOUNT_RESOLVER_KEY = "moderatorclient.fullAccountResolver";
 
     private static final DateTimeFormatter DT_DATETIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter DT_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd");
@@ -599,6 +608,39 @@ public class ViewHelper {
         };
     }
 
+    /** Take this before loading a user's notes and pass it to {@link #cacheUserNotes}. */
+    public static long userNotesVersion(String userId) {
+        return noteVersions.getOrDefault(userId, 0L);
+    }
+
+    /**
+     * Stores freshly loaded notes so the name tooltip and menu can show them without another request, unless the
+     * notes changed after the load started ({@code versionAtLoad} is then outdated).
+     */
+    public static void cacheUserNotes(String userId, List<UserNoteFX> notes, long versionAtLoad) {
+        if (userId != null && notes != null && userNotesVersion(userId) == versionAtLoad) {
+            noteCache.put(userId, notes);
+        }
+    }
+
+    /** Call after adding, editing or deleting a note of {@code userId}. */
+    public static void invalidateUserNotes(String userId) {
+        if (userId == null) {
+            return;
+        }
+        noteVersions.merge(userId, 1L, Long::sum);
+        noteCache.remove(userId);
+    }
+
+    private static CompletableFuture<List<UserNoteFX>> loadUserNotes(String userId, UserService userService) {
+        long version = userNotesVersion(userId);
+        return CompletableFuture.supplyAsync(() -> userService.getUserNotes(userId))
+                .thenApply(notes -> {
+                    cacheUserNotes(userId, notes, version);
+                    return notes;
+                });
+    }
+
     private static <T> void installNoteTooltipAndMenu(
             TableCell<T, ?> cell,
             Supplier<List<PlayerFX>> playersSupplier,
@@ -611,7 +653,9 @@ public class ViewHelper {
         tooltip.setShowDelay(javafx.util.Duration.millis(500));
         cell.setTooltip(tooltip);
 
-        cell.addEventHandler(MouseEvent.MOUSE_ENTERED, event -> {
+        // Load notes only when the tooltip actually opens (after the hover delay), not for every row the
+        // mouse passes over.
+        tooltip.setOnShowing(event -> {
             List<PlayerFX> players = playersSupplier.get();
             if (players == null || players.isEmpty()) {
                 tooltip.setText("");
@@ -632,9 +676,8 @@ public class ViewHelper {
             tooltip.setText("Loading notes…");
             ids.stream()
                     .filter(id -> !noteCache.containsKey(id) && noteLoadingInFlight.add(id))
-                    .forEach(id -> CompletableFuture.supplyAsync(() -> userService.getUserNotes(id))
+                    .forEach(id -> loadUserNotes(id, userService)
                             .thenAccept(notes -> Platform.runLater(() -> {
-                                noteCache.put(id, notes);
                                 noteLoadingInFlight.remove(id);
                                 List<PlayerFX> current = playersSupplier.get();
                                 if (current != null && current.stream().anyMatch(p -> id.equals(p != null ? p.getId() : null))) {
@@ -670,19 +713,33 @@ public class ViewHelper {
 
                 List<PlayerFX> players = playersSupplier.get();
                 List<MenuItem> noteItems = new ArrayList<>();
+                buildNoteMenuSection(noteItems, players, userService, uiService, null);
 
-                if (players != null && !players.isEmpty()) {
-                    noteItems.add(new SeparatorMenuItem());
-                    if (players.size() == 1) {
-                        buildNoteMenuItems(noteItems, players.get(0), userService, uiService);
-                    } else {
-                        for (PlayerFX player : players) {
-                            if (player == null) continue;
-                            Menu playerMenu = new Menu(player.getLogin() != null ? player.getLogin() : "?");
-                            buildNoteMenuItems(playerMenu.getItems(), player, userService, uiService);
-                            noteItems.add(playerMenu);
-                        }
-                    }
+                // The menu lists existing notes from the cache; load the missing ones and fill them in.
+                List<String> missingIds = players == null ? List.of() : players.stream()
+                        .filter(p -> p != null && p.getId() != null && !noteCache.containsKey(p.getId()))
+                        .map(PlayerFX::getId)
+                        .distinct()
+                        .toList();
+                if (!missingIds.isEmpty()) {
+                    noteItems.add(disabledMenuItem("Loading notes…"));
+                    CompletableFuture.allOf(missingIds.stream()
+                                    .map(id -> loadUserNotes(id, userService))
+                                    .toArray(CompletableFuture[]::new))
+                            .whenComplete((ignored, failure) -> Platform.runLater(() -> {
+                                if (failure != null) {
+                                    log.warn("Failed to load notes for the context menu", failure);
+                                }
+                                if (!tableMenu.isShowing() || !tableMenu.getItems().containsAll(noteItems)) {
+                                    return;
+                                }
+                                int index = tableMenu.getItems().indexOf(noteItems.getFirst());
+                                tableMenu.getItems().removeAll(noteItems);
+                                noteItems.clear();
+                                buildNoteMenuSection(noteItems, players, userService, uiService,
+                                        failure != null ? "Failed to load notes" : null);
+                                tableMenu.getItems().addAll(Math.max(0, index), noteItems);
+                            }));
                 }
 
                 if (!noteItems.isEmpty()) {
@@ -699,6 +756,34 @@ public class ViewHelper {
                 tableMenu.show(cell, event.getScreenX(), event.getScreenY());
             });
         }
+    }
+
+    private static void buildNoteMenuSection(List<MenuItem> noteItems, @Nullable List<PlayerFX> players,
+                                             UserService userService, UiService uiService,
+                                             @Nullable String statusText) {
+        if (players == null || players.isEmpty()) {
+            return;
+        }
+        noteItems.add(new SeparatorMenuItem());
+        if (players.size() == 1) {
+            buildNoteMenuItems(noteItems, players.get(0), userService, uiService);
+        } else {
+            for (PlayerFX player : players) {
+                if (player == null) continue;
+                Menu playerMenu = new Menu(player.getLogin() != null ? player.getLogin() : "?");
+                buildNoteMenuItems(playerMenu.getItems(), player, userService, uiService);
+                noteItems.add(playerMenu);
+            }
+        }
+        if (statusText != null) {
+            noteItems.add(disabledMenuItem(statusText));
+        }
+    }
+
+    private static MenuItem disabledMenuItem(String text) {
+        MenuItem item = new MenuItem(text);
+        item.setDisable(true);
+        return item;
     }
 
     private static String buildMultiPlayerNoteText(List<PlayerFX> players) {
@@ -758,7 +843,7 @@ public class ViewHelper {
             UserNoteFX newNote = new UserNoteFX();
             newNote.setPlayer(player);
             controller.setUserNoteFX(newNote);
-            controller.addPostedListener(posted -> noteCache.remove(player.getId()));
+            controller.addPostedListener(posted -> invalidateUserNotes(player.getId()));
         } else {
             controller.setUserNoteFX(note);
         }
@@ -766,7 +851,7 @@ public class ViewHelper {
         stage.setTitle(note == null ? "Add note" : "Edit note");
         stage.setScene(new Scene(controller.getRoot()));
         stage.showAndWait();
-        noteCache.remove(player.getId());
+        invalidateUserNotes(player.getId());
     }
 
     private static void deleteNote(UserNoteFX note, PlayerFX player, UserService userService) {
@@ -777,7 +862,7 @@ public class ViewHelper {
         confirm.showAndWait().ifPresent(result -> {
             if (result == ButtonType.OK) {
                 CompletableFuture.runAsync(() -> userService.deleteUserNote(note.getId()))
-                        .thenRun(() -> Platform.runLater(() -> noteCache.remove(player.getId())))
+                        .thenRun(() -> Platform.runLater(() -> invalidateUserNotes(player.getId())))
                         .exceptionally(e -> {
                             log.warn("Failed to delete note {}", note.getId(), e);
                             return null;
@@ -1132,11 +1217,8 @@ public class ViewHelper {
         });
 
         MenuItem menuItemAddToSmurfManagement = new MenuItem("Add to Smurf Management");
-        menuItemAddToSmurfManagement.setOnAction(action -> {
-            for (PlayerFX playerFX : tableView.getSelectionModel().getSelectedItems()) {
-                saveUserToJsonFile(playerFX, SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, "Manually added via right-click");
-            }
-        });
+        menuItemAddToSmurfManagement.setOnAction(action -> addToSmurfManagement(tableView,
+                List.copyOf(tableView.getSelectionModel().getSelectedItems())));
 
         MenuItem gogLookupMenuItem = new MenuItem("Lookup GogID");
         gogLookupMenuItem.disableProperty().bind(Bindings.createBooleanBinding(() -> {
@@ -1533,6 +1615,49 @@ public class ViewHelper {
     }
 
     /**
+     * Saves the selected rows to Smurf Management. Rows that only carry lookup data are first resolved to the
+     * full account through the table's {@link #FULL_ACCOUNT_RESOLVER_KEY}; an account that cannot be loaded is
+     * reported and not saved, so no entry is written without its name history.
+     */
+    @SuppressWarnings("unchecked")
+    private static void addToSmurfManagement(TableView<PlayerFX> tableView, List<PlayerFX> selected) {
+        String sourceEvent = "Manually added via right-click";
+        java.util.function.UnaryOperator<PlayerFX> resolver =
+                (java.util.function.UnaryOperator<PlayerFX>) tableView.getProperties().get(FULL_ACCOUNT_RESOLVER_KEY);
+        if (resolver == null) {
+            selected.forEach(player -> saveUserToJsonFile(player, SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, sourceEvent));
+            return;
+        }
+        CompletableFuture.supplyAsync(() -> {
+            List<PlayerFX> resolved = new ArrayList<>();
+            List<PlayerFX> failed = new ArrayList<>();
+            for (PlayerFX player : selected) {
+                PlayerFX full = null;
+                try {
+                    full = resolver.apply(player);
+                } catch (RuntimeException e) {
+                    log.warn("Could not load full account {} for Smurf Management", player.getId(), e);
+                }
+                (full != null ? resolved : failed).add(full != null ? full : player);
+            }
+            return new List[]{resolved, failed};
+        }).thenAccept(lists -> Platform.runLater(() -> {
+            List<PlayerFX> resolved = lists[0];
+            List<PlayerFX> failed = lists[1];
+            resolved.forEach(player -> saveUserToJsonFile(player, SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, sourceEvent));
+            if (!failed.isEmpty()) {
+                Alert alert = new Alert(Alert.AlertType.WARNING);
+                alert.setTitle("Add to Smurf Management");
+                alert.setHeaderText("Not added: the full account could not be loaded");
+                alert.setContentText(failed.stream()
+                        .map(player -> player.getLogin() + " (" + player.getId() + ")")
+                        .collect(Collectors.joining("\n")));
+                alert.show();
+            }
+        }));
+    }
+
+    /**
      * Saves or updates a user's data in a JSON file.
      *
      * @param playerFX    The PlayerFX object containing the player data to be saved or updated.
@@ -1701,15 +1826,16 @@ public class ViewHelper {
     }
 
     /**
-     * Bulk equivalent of {@link #saveUserToJsonFile}: applies every entry in {@code playersById} onto the
-     * current on-disk state in a single read + write, instead of one read + write per user. Used by the
-     * "Run Smurf Management" bulk check, whose parallel workers just collect results in memory
-     * (see {@code UserManagementController.runBulkSmurfLookup}) and hand the whole batch here once all of
-     * them are done. Still safe against a concurrent single-item edit/removal (e.g. a moderator editing a
-     * comment mid-run) because it takes the same lock and re-reads the file fresh right before merging.
+     * Refreshes the users in {@code playersById} that are still in the file, in a single read + write instead
+     * of one per user. Used by the "Run Smurf Management" bulk check, whose parallel workers collect results in
+     * memory (see {@code SmurfVillageLookup.runBulk}) and hand the whole batch here once they are done. It takes
+     * the same lock as single edits and re-reads the file right before merging, and it never adds an entry: a
+     * user missing from the file was removed while the run was going, and stays removed.
+     *
+     * @return false if the file could not be read or written
      */
-    public static void applyBulkPlayerUpdates(java.util.Map<String, PlayerFX> playersById, Path pathJson, String sourceEvent) {
-        if (playersById.isEmpty()) return;
+    public static boolean refreshExistingPlayers(java.util.Map<String, PlayerFX> playersById, Path pathJson, String sourceEvent) {
+        if (playersById.isEmpty()) return true;
 
         synchronized (com.faforever.moderatorclient.ui.main_window.SmurfManagementController.SMURF_MANAGEMENT_JSON_LOCK) {
             try {
@@ -1719,21 +1845,21 @@ public class ViewHelper {
 
                 for (java.util.Map.Entry<String, PlayerFX> entry : playersById.entrySet()) {
                     UserDataController existingUser = byId.get(entry.getKey());
-                    UserDataController updatedUser = applyPlayerUpdate(existingUser, entry.getValue(), sourceEvent);
-                    if (existingUser == null) {
-                        jsonUsers.add(updatedUser);
+                    if (existingUser != null) {
+                        applyPlayerUpdate(existingUser, entry.getValue(), sourceEvent);
                     }
                 }
 
                 writeUsersToJsonFile(jsonUsers, pathJson);
             } catch (IOException e) {
                 log.error("Failed bulk update of {}", pathJson, e);
-                return;
+                return false;
             }
         }
 
         smurfManagementController.loadSmurfManagementUsers();
         smurfManagementController.createSmurfManagementTable();
+        return true;
     }
 
     private static final String[] NOTEPAD_PLUS_PLUS_ENV_CANDIDATES = {"ProgramFiles", "ProgramFiles(x86)"};

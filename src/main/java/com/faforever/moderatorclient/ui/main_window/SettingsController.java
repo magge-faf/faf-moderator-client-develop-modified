@@ -46,7 +46,7 @@ public class SettingsController implements Controller<Pane> {
     private final ReplayPausePointService replayPausePointService;
     private final com.faforever.moderatorclient.ui.NewFeatureBadgeService newFeatureBadgeService;
     @FXML
-    public Label newFeatureBadgesStatusLabel;
+    public Label debugStatusLabel;
 
     public VBox root;
     @FXML
@@ -574,19 +574,33 @@ public class SettingsController implements Controller<Pane> {
         });
     }
 
+    /** Bumped per Debug action, so a slow result does not replace the status of a later action. FX thread only. */
+    private long debugStatusAction;
+
+    private long setDebugStatus(String text) {
+        debugStatusLabel.setText(text);
+        return ++debugStatusAction;
+    }
+
+    private void setDebugStatusIfCurrent(long action, String text) {
+        if (action == debugStatusAction) {
+            debugStatusLabel.setText(text);
+        }
+    }
+
     public void onDebugUpdateWindow() {
-        updaterDataFolderStatusLabel.setText("Loading latest GitHub release...");
+        long status = setDebugStatus("Loading latest GitHub release...");
         Thread updateDebugThread = new Thread(() -> {
             try {
                 applicationUpdateService.fetchLatestRelease().ifPresentOrElse(
                         release -> Platform.runLater(() -> {
-                            updaterDataFolderStatusLabel.setText("Loaded " + release.displayName() + " from GitHub.");
+                            setDebugStatusIfCurrent(status, "Loaded " + release.displayName() + " from GitHub.");
                             mainController.showUpdatePopupForDebug(release);
                         }),
-                        () -> Platform.runLater(() -> updaterDataFolderStatusLabel.setText("No GitHub release found."))
+                        () -> Platform.runLater(() -> setDebugStatusIfCurrent(status, "No GitHub release found."))
                 );
             } catch (Exception e) {
-                Platform.runLater(() -> updaterDataFolderStatusLabel.setText("Failed to load latest release: " + e.getMessage()));
+                Platform.runLater(() -> setDebugStatusIfCurrent(status, "Failed to load latest release: " + e.getMessage()));
                 log.warn("Failed to load latest release for updater debug window", e);
             }
         }, "update-debug-window");
@@ -728,7 +742,7 @@ public class SettingsController implements Controller<Pane> {
 
     public void onResetNewFeatureBadges() {
         int shown = newFeatureBadgeService.resetBadges();
-        newFeatureBadgesStatusLabel.setText("Reset: " + shown + " badge(s) shown again.");
+        setDebugStatus("Reset: " + shown + " badge(s) shown again.");
     }
 
     public void onOpenModsFolder() {
