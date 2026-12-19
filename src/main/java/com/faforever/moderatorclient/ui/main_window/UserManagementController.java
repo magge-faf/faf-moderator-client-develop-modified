@@ -558,6 +558,14 @@ public class UserManagementController implements Controller<SplitPane> {
     private void setupTableViews() {
         ViewHelper.buildUserTableView(platformService, userSearchTableView, users, null,
                 playerFX -> ViewHelper.loadForceRenameDialog(uiService, playerFX), true, communicationService, userService, uiService, searchHighlightTerm);
+        userSearchTableView.getProperties().put(ViewHelper.FULL_ACCOUNT_RESOLVER_KEY,
+                (java.util.function.UnaryOperator<PlayerFX>) player -> {
+                    if (!leanPlayerIds.contains(player.getId())) {
+                        return player;
+                    }
+                    List<PlayerFX> found = userService.findUsersByAttribute("id", player.getId());
+                    return found.isEmpty() ? null : found.getFirst();
+                });
         // Same action as the button in Last Games: uses its featured mod filter and game count
         MenuItem openGameAnalysisMenuItem = new MenuItem("Open Game Analysis");
         newFeatureBadgeService.decorate(openGameAnalysisMenuItem, NewFeatureBadgeService.GAME_ANALYSIS_FEATURE);
@@ -1414,16 +1422,15 @@ public class UserManagementController implements Controller<SplitPane> {
             return;
         }
 
-        Task<Void> task = new Task<>() {
+        Task<SmurfVillageLookup.BulkResult> task = new Task<>() {
             private long startTime;
             private final AtomicInteger processedCount = new AtomicInteger();
 
             @Override
-            protected Void call() throws InterruptedException {
+            protected SmurfVillageLookup.BulkResult call() throws InterruptedException {
                 startTime = System.currentTimeMillis();
-                smurfVillageLookup.runBulk(userIds, "smurf management".equals(taskName), processedCount,
+                return smurfVillageLookup.runBulk(userIds, "smurf management".equals(taskName), processedCount,
                         text -> Platform.runLater(() -> progressLabel.setText(text)), this::isCancelled);
-                return null;
             }
 
             @Override
@@ -1446,11 +1453,13 @@ public class UserManagementController implements Controller<SplitPane> {
                     }
 
                     int processed = processedCount.get();
-                    if (smurfVillageLookup.isCancelRequested()) {
-                        progressLabel.setText("Cancelled: " + processed + "/" + userIds.size() + " users in " + formattedTime + ".");
-                    } else {
-                        progressLabel.setText("Done: " + processed + "/" + userIds.size() + " users in " + formattedTime + ".");
+                    SmurfVillageLookup.BulkResult result = getValue();
+                    String summary = (result.cancelled() ? "Cancelled: " : "Done: ")
+                            + processed + "/" + userIds.size() + " users in " + formattedTime + ".";
+                    if (result.refreshSaveFailed()) {
+                        summary += " Saving the refreshed data to smurf_management.json failed, see the log.";
                     }
+                    progressLabel.setText(summary);
                 });
             }
 
@@ -1572,8 +1581,13 @@ public class UserManagementController implements Controller<SplitPane> {
         }
 
         @Override
-        public void saveExcludedItem(Map<String, Object> excludedItem) {
-            excludedHardwareItemsController.saveExcludedItem(excludedItem);
+        public boolean saveExcludedItem(Map<String, Object> excludedItem) {
+            return excludedHardwareItemsController.saveExcludedItem(excludedItem);
+        }
+
+        @Override
+        public void pauseCleared() {
+            Platform.runLater(() -> checkRecentAccountsForSmurfsPauseButton.setText("Pause"));
         }
     }
 

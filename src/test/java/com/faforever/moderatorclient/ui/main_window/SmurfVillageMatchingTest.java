@@ -77,7 +77,14 @@ class SmurfVillageMatchingTest {
         Map<SmurfLookupAttribute, Set<String>> queried = Map.of(SmurfLookupAttribute.HASH, Set.of("h1"));
 
         assertThat(SmurfVillageMatching.groupByMatchedAttribute(
-                List.of(player("1", null), player("2", null, "H1")), queried, "1"), is(nullValue()));
+                List.of(player("1", null), player("2", null, "h2")), queried, "1"), is(nullValue()));
+    }
+
+    @Test
+    void matchingIgnoresCaseLikeTheApiFilter() {
+        PlayerFX player = player("2", null, "ABC");
+
+        assertThat(SmurfVillageMatching.matchingValues(player, SmurfLookupAttribute.HASH, List.of("abc")), contains("abc"));
     }
 
     @Test

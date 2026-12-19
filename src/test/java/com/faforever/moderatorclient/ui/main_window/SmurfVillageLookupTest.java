@@ -2,11 +2,15 @@ package com.faforever.moderatorclient.ui.main_window;
 
 import com.faforever.moderatorclient.api.domain.UserService;
 import com.faforever.moderatorclient.ui.domain.PlayerFX;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -29,13 +33,18 @@ import static org.mockito.Mockito.when;
 
 class SmurfVillageLookupTest {
 
-    // Values unlikely to be on a developer's real exclusion list, which the lookup reads from disk.
     private static final String HASH = "smurf-village-test-hash";
     private static final String IP = "203.0.113.77";
 
     private final UserService userService = mock(UserService.class);
     private final RecordingView view = new RecordingView();
-    private final SmurfVillageLookup lookup = new SmurfVillageLookup(userService, view);
+    private SmurfVillageLookup lookup;
+
+    @BeforeEach
+    void setUp(@TempDir Path configurationDirectory) {
+        // An empty configuration folder: no exclusions and no auto-continue values from the installed client.
+        lookup = new SmurfVillageLookup(userService, view, configurationDirectory);
+    }
 
     private static SmurfLookupSettings hashAndIp(int threshold, boolean prompt) {
         return new SmurfLookupSettings(
@@ -111,6 +120,51 @@ class SmurfVillageLookupTest {
     }
 
     @Test
+    void valuesOfALookupThatFailedStayAvailableForTheNextAccount() {
+        when(userService.findUsersForSmurfLookupAnyOf(anyMap(), anyInt()))
+                .thenThrow(new ResourceAccessException("connection reset"))
+                .thenReturn(List.of());
+        lookup.configure(hashAndIp(10, false), 1);
+
+        lookup.lookup("1", player("1", IP, HASH));
+        lookup.lookup("2", player("2", IP, HASH));
+
+        // The second account shares both values; they were never queried, so it queries them again.
+        verify(userService, times(2)).findUsersForSmurfLookupAnyOf(anyMap(), anyInt());
+    }
+
+    @Test
+    void cancelAtTheThresholdLiftsAPauseSoWaitingWorkersEnd() {
+        PlayerFX current = player("1", null, HASH);
+        List<PlayerFX> crowd = List.of(current, player("2", null, HASH), player("3", null, HASH));
+        when(userService.findUsersForSmurfLookup(anyString(), anyCollection(), anyInt())).thenReturn(crowd);
+        view.thresholdChoice = SmurfVillageLookup.ThresholdChoice.CANCEL;
+        view.pauseWhileAsking = lookup;
+        lookup.configure(hashAndIp(1, true), 1);
+
+        lookup.lookup("1", current);
+
+        assertThat(view.pauseClearedCalls, is(1));
+        // Not paused anymore: toggling pauses again.
+        assertThat(lookup.togglePause(), is(true));
+    }
+
+    @Test
+    void aFailedExclusionSaveIsNotReportedAsAdded() {
+        PlayerFX current = player("1", null, HASH);
+        List<PlayerFX> crowd = List.of(current, player("2", null, HASH), player("3", null, HASH));
+        when(userService.findUsersForSmurfLookup(anyString(), anyCollection(), anyInt())).thenReturn(crowd);
+        view.thresholdChoice = SmurfVillageLookup.ThresholdChoice.EXCLUDE;
+        view.exclusionSaves = false;
+        lookup.configure(hashAndIp(1, true), 1);
+
+        lookup.lookup("1", current);
+
+        assertThat(view.log(), containsString("saving it to the exclusion list failed"));
+        assertThat(view.log().contains("(added to exclusion list)"), is(false));
+    }
+
+    @Test
     void stopEndsTheAccountLoopOnce() {
         assertThat(lookup.mayContinueWithNextAccount(), is(true));
         lookup.stop();
@@ -123,6 +177,10 @@ class SmurfVillageLookupTest {
         final List<PlayerFX> accounts = Collections.synchronizedList(new ArrayList<>());
         final List<Map<String, Object>> excludedItems = new ArrayList<>();
         SmurfVillageLookup.ThresholdChoice thresholdChoice = SmurfVillageLookup.ThresholdChoice.CONTINUE;
+        boolean exclusionSaves = true;
+        int pauseClearedCalls;
+        /** Pauses this lookup while the prompt is open, as a moderator can. */
+        SmurfVillageLookup pauseWhileAsking;
 
         String log() {
             return String.join("", logEntries);
@@ -150,6 +208,9 @@ class SmurfVillageLookupTest {
 
         @Override
         public SmurfVillageLookup.ThresholdChoice askThreshold(String displayName, String value, int threshold) {
+            if (pauseWhileAsking != null) {
+                pauseWhileAsking.togglePause();
+            }
             return thresholdChoice;
         }
 
@@ -159,8 +220,16 @@ class SmurfVillageLookupTest {
         }
 
         @Override
-        public void saveExcludedItem(Map<String, Object> excludedItem) {
-            excludedItems.add(excludedItem);
+        public boolean saveExcludedItem(Map<String, Object> excludedItem) {
+            if (exclusionSaves) {
+                excludedItems.add(excludedItem);
+            }
+            return exclusionSaves;
+        }
+
+        @Override
+        public void pauseCleared() {
+            pauseClearedCalls++;
         }
     }
 }

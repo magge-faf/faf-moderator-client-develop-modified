@@ -12,9 +12,11 @@ import org.springframework.web.client.RestClientResponseException;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -58,7 +60,15 @@ final class SmurfVillageLookup {
         void showRelatedAccounts(Supplier<List<PlayerFX>> loader, String displayName, String value,
                                  AtomicInteger loadedCount) throws InterruptedException;
 
-        void saveExcludedItem(Map<String, Object> excludedItem);
+        /** @return whether the value is on the exclusion list now; false if saving failed */
+        boolean saveExcludedItem(Map<String, Object> excludedItem);
+
+        /** The lookup was cancelled while paused and runs again; the pause control should show "Pause". */
+        void pauseCleared();
+    }
+
+    /** How a bulk run ended, for its summary line. */
+    record BulkResult(boolean cancelled, boolean refreshSaveFailed) {
     }
 
     enum ThresholdChoice {
@@ -69,16 +79,15 @@ final class SmurfVillageLookup {
         CANCEL
     }
 
-    private static final File EXCLUDED_ITEMS_FILE =
-            ApplicationPaths.resolveConfigurationDirectory().resolve("excluded_items.json").toFile();
-    private static final File AUTO_CONTINUE_THRESHOLD_FILE =
-            ApplicationPaths.resolveConfigurationDirectory().resolve("auto_continue_threshold_values.json").toFile();
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     /** Separates property and value in an auto-continue key; cannot occur in either. */
     private static final char AUTO_CONTINUE_KEY_SEPARATOR = '\u0000';
 
     private final UserService userService;
     private final View view;
+    private final File excludedItemsFile;
+    /** Also the lock for its writes: one file shared by every lookup in the client. */
+    private final File autoContinueThresholdFile;
 
     private final Set<String> checkedAccounts = ConcurrentHashMap.newKeySet();
     private final Map<SmurfLookupAttribute, Set<String>> checkedValues = new EnumMap<>(SmurfLookupAttribute.class);
@@ -96,8 +105,15 @@ final class SmurfVillageLookup {
     private volatile int workerCount = 1;
 
     SmurfVillageLookup(UserService userService, View view) {
+        this(userService, view, ApplicationPaths.resolveConfigurationDirectory());
+    }
+
+    /** @param configurationDirectory where excluded_items.json and the auto-continue list are kept */
+    SmurfVillageLookup(UserService userService, View view, Path configurationDirectory) {
         this.userService = userService;
         this.view = view;
+        this.excludedItemsFile = configurationDirectory.resolve("excluded_items.json").toFile();
+        this.autoContinueThresholdFile = configurationDirectory.resolve("auto_continue_threshold_values.json").toFile();
         for (SmurfLookupAttribute attribute : SmurfLookupAttribute.values()) {
             checkedValues.put(attribute, ConcurrentHashMap.newKeySet());
         }
@@ -142,6 +158,20 @@ final class SmurfVillageLookup {
             stopped = true;
             cancelRequested = true;
             pauseLock.notifyAll();
+        }
+    }
+
+    /** "Cancel Process" in the threshold prompt: ends the run and wakes workers waiting on a pause. */
+    private void cancelFromPrompt() {
+        boolean wasPaused;
+        synchronized (pauseLock) {
+            wasPaused = paused;
+            paused = false;
+            cancelRequested = true;
+            pauseLock.notifyAll();
+        }
+        if (wasPaused) {
+            view.pauseCleared();
         }
     }
 
@@ -207,13 +237,15 @@ final class SmurfVillageLookup {
      * one at a time while the other workers wait.
      *
      * @param saveToSmurfManagement also refresh each user's entry in smurf_management.json (one write at the end)
-     * @param progress              receives the progress text, on the worker threads
+     * @param progress              receives the progress text in order, on the worker threads
      */
-    void runBulk(Set<String> userIds, boolean saveToSmurfManagement, AtomicInteger processedCount,
-                 Consumer<String> progress, BooleanSupplier taskCancelled) throws InterruptedException {
+    BulkResult runBulk(Set<String> userIds, boolean saveToSmurfManagement, AtomicInteger processedCount,
+                       Consumer<String> progress, BooleanSupplier taskCancelled) throws InterruptedException {
         int total = userIds.size();
         int workers = Math.max(1, Math.min(workerCount, total));
         Map<String, PlayerFX> refreshedPlayers = new ConcurrentHashMap<>();
+        Object progressLock = new Object();
+        boolean refreshSaveFailed = false;
         progress.accept("Processing " + total + " users with " + workers + " worker(s)...");
 
         AtomicInteger threadNumber = new AtomicInteger();
@@ -241,8 +273,11 @@ final class SmurfVillageLookup {
                             log.error("Error processing user ID {}", userId, e);
                         }
                     }
-                    int processed = processedCount.incrementAndGet();
-                    progress.accept(processed + "/" + total + " users processed (" + workers + " worker(s))...");
+                    // Count and publish together, so a slower worker cannot show an older count after a newer one.
+                    synchronized (progressLock) {
+                        int processed = processedCount.incrementAndGet();
+                        progress.accept(processed + "/" + total + " users processed (" + workers + " worker(s))...");
+                    }
                 });
             }
             executor.shutdown();
@@ -254,10 +289,11 @@ final class SmurfVillageLookup {
         } finally {
             executor.shutdownNow();
             if (!refreshedPlayers.isEmpty()) {
-                ViewHelper.applyBulkPlayerUpdates(refreshedPlayers,
-                        SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, "Added by Run Smurf Management");
+                refreshSaveFailed = !ViewHelper.refreshExistingPlayers(refreshedPlayers,
+                        SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, "Updated by Run Smurf Management");
             }
         }
+        return new BulkResult(cancelRequested, refreshSaveFailed);
     }
 
     private void lookupAccount(String playerId, PlayerFX knownPlayer) {
@@ -308,11 +344,23 @@ final class SmurfVillageLookup {
         // so the recursive check below does not fetch them again.
         Map<String, PlayerFX> relatedAccounts = new LinkedHashMap<>();
 
-        if (cancelRequested) {
-            output("\n[cancelled] Process canceled during attribute scanning.\n");
-            return;
+        Set<SmurfLookupAttribute> completedAttributes = EnumSet.noneOf(SmurfLookupAttribute.class);
+        try {
+            if (cancelRequested) {
+                output("\n[cancelled] Process canceled during attribute scanning.\n");
+                return;
+            }
+            lookupAttributes(valuesByAttribute, relatedAccounts, currentPlayer, excludedItems, completedAttributes);
+        } finally {
+            // Values are claimed before they are queried so parallel workers do not query them twice. Hand back
+            // the ones of attributes that were not completed (failure, cancel), so a later account can still
+            // query them.
+            valuesByAttribute.forEach((attribute, values) -> {
+                if (!completedAttributes.contains(attribute)) {
+                    checkedValues.get(attribute).removeAll(values);
+                }
+            });
         }
-        lookupAttributes(valuesByAttribute, relatedAccounts, currentPlayer, excludedItems);
 
         if (cancelRequested) {
             output("\n[cancelled] Process canceled before recursion.\n");
@@ -375,11 +423,11 @@ final class SmurfVillageLookup {
      */
     private void lookupAttributes(Map<SmurfLookupAttribute, Set<String>> valuesByAttribute,
                                   Map<String, PlayerFX> relatedAccounts, PlayerFX currentPlayer,
-                                  List<Map<String, Object>> excludedItems) {
+                                  List<Map<String, Object>> excludedItems, Set<SmurfLookupAttribute> completed) {
         if (valuesByAttribute.isEmpty() || cancelRequested) return;
         if (valuesByAttribute.size() == 1) {
             Map.Entry<SmurfLookupAttribute, Set<String>> only = valuesByAttribute.entrySet().iterator().next();
-            lookupAttributeValues(only.getValue(), only.getKey(), relatedAccounts, currentPlayer, excludedItems);
+            lookupAttributeValues(only.getValue(), only.getKey(), relatedAccounts, currentPlayer, excludedItems, completed);
             return;
         }
 
@@ -416,22 +464,25 @@ final class SmurfVillageLookup {
             }
             for (Map.Entry<SmurfLookupAttribute, Set<String>> entry : valuesByAttribute.entrySet()) {
                 if (cancelRequested) return;
-                lookupAttributeValues(entry.getValue(), entry.getKey(), relatedAccounts, currentPlayer, excludedItems);
+                lookupAttributeValues(entry.getValue(), entry.getKey(), relatedAccounts, currentPlayer, excludedItems,
+                        completed);
             }
             return;
         }
 
         for (Map.Entry<SmurfLookupAttribute, Set<String>> entry : valuesByAttribute.entrySet()) {
             if (cancelRequested) return;
-            reportAttributeMatches(entry.getValue(), entry.getKey(), matchesByAttribute.get(entry.getKey()),
-                    relatedAccounts, currentPlayer, excludedItems);
+            if (reportAttributeMatches(entry.getValue(), entry.getKey(), matchesByAttribute.get(entry.getKey()),
+                    relatedAccounts, currentPlayer, excludedItems)) {
+                completed.add(entry.getKey());
+            }
         }
     }
 
     /** One attribute in one request, then reported. */
     private void lookupAttributeValues(Set<String> toProcess, SmurfLookupAttribute attribute,
                                        Map<String, PlayerFX> relatedAccounts, PlayerFX currentPlayer,
-                                       List<Map<String, Object>> excludedItems) {
+                                       List<Map<String, Object>> excludedItems, Set<SmurfLookupAttribute> completed) {
         if (toProcess.isEmpty() || cancelRequested) return;
 
         view.showProcessingItem(attribute.type() + ": [" + toProcess.size() + " value(s)]");
@@ -450,14 +501,18 @@ final class SmurfVillageLookup {
             throw e;
         }
 
-        reportAttributeMatches(toProcess, attribute, users, relatedAccounts, currentPlayer, excludedItems);
+        if (reportAttributeMatches(toProcess, attribute, users, relatedAccounts, currentPlayer, excludedItems)) {
+            completed.add(attribute);
+        }
     }
 
     /**
      * Prints the accounts {@code users} found for one attribute's values and queues them for the related-account
      * check. Over the threshold, each value is looked up on its own so it can be excluded, continued or cancelled.
+     *
+     * @return whether every value was handled; false if the run was cancelled part way
      */
-    private void reportAttributeMatches(Set<String> toProcess, SmurfLookupAttribute attribute, List<PlayerFX> users,
+    private boolean reportAttributeMatches(Set<String> toProcess, SmurfLookupAttribute attribute, List<PlayerFX> users,
                                         Map<String, PlayerFX> relatedAccounts, PlayerFX currentPlayer,
                                         List<Map<String, Object>> excludedItems) {
         SmurfLookupSettings currentSettings = settings;
@@ -468,10 +523,10 @@ final class SmurfVillageLookup {
             output(String.format("\n[%s] batch exceeded threshold (%d) - switching to per-value for exclusion control",
                     displayName, currentSettings.threshold()));
             for (String value : toProcess) {
-                if (cancelRequested) return;
+                if (cancelRequested) return false;
                 lookupSingleValue(value, attribute, relatedAccounts, currentPlayer, excludedItems);
             }
-            return;
+            return !cancelRequested;
         }
 
         boolean showMatchedValues = toProcess.size() > 1;
@@ -484,6 +539,7 @@ final class SmurfVillageLookup {
                             ? null
                             : String.format("\n      shared %s: %s", displayName, String.join(" | ", matchedValues));
                 });
+        return true;
     }
 
     /** One value of an attribute whose batch went over the threshold, with the threshold prompt. */
@@ -519,7 +575,7 @@ final class SmurfVillageLookup {
                     : resolveThresholdChoice(value, attribute, otherAccounts.size(), currentPlayerId);
             switch (choice) {
                 case CANCEL -> {
-                    cancelRequested = true;
+                    cancelFromPrompt();
                     return;
                 }
                 case EXCLUDE -> {
@@ -530,8 +586,12 @@ final class SmurfVillageLookup {
                             "Excluded by user prompt: more than %d related accounts found for [%s = %s]",
                             currentSettings.threshold(), property, value));
                     excludedItems.add(newExcluded);
-                    view.saveExcludedItem(newExcluded);
-                    output(String.format("\n[excluded] [%s] = [%s] (added to exclusion list)", displayName, value));
+                    if (view.saveExcludedItem(newExcluded)) {
+                        output(String.format("\n[excluded] [%s] = [%s] (added to exclusion list)", displayName, value));
+                    } else {
+                        output(String.format("\n[excluded] [%s] = [%s] (skipped; saving it to the exclusion list failed)",
+                                displayName, value));
+                    }
                     return;
                 }
                 case CONTINUE_ALWAYS -> {
@@ -715,12 +775,12 @@ final class SmurfVillageLookup {
 
     private List<Map<String, Object>> loadExcludedItems() {
         try {
-            if (EXCLUDED_ITEMS_FILE.exists() && EXCLUDED_ITEMS_FILE.length() > 0) {
-                Map<String, List<Map<String, Object>>> rootData = OBJECT_MAPPER.readValue(EXCLUDED_ITEMS_FILE,
+            if (excludedItemsFile.exists() && excludedItemsFile.length() > 0) {
+                Map<String, List<Map<String, Object>>> rootData = OBJECT_MAPPER.readValue(excludedItemsFile,
                         new TypeReference<Map<String, List<Map<String, Object>>>>() {});
                 return new ArrayList<>(rootData.getOrDefault("excluded_items", List.of()));
             }
-            log.debug("Excluded items file is empty or missing: {}", EXCLUDED_ITEMS_FILE.getAbsolutePath());
+            log.debug("Excluded items file is empty or missing: {}", excludedItemsFile.getAbsolutePath());
         } catch (IOException e) {
             log.error("Failed to load excluded items: {}", e.getMessage());
         }
@@ -737,8 +797,8 @@ final class SmurfVillageLookup {
 
     private void loadAutoContinueThresholdValues() {
         try {
-            if (AUTO_CONTINUE_THRESHOLD_FILE.exists() && AUTO_CONTINUE_THRESHOLD_FILE.length() > 0) {
-                List<Map<String, String>> entries = OBJECT_MAPPER.readValue(AUTO_CONTINUE_THRESHOLD_FILE,
+            if (autoContinueThresholdFile.exists() && autoContinueThresholdFile.length() > 0) {
+                List<Map<String, String>> entries = OBJECT_MAPPER.readValue(autoContinueThresholdFile,
                         new TypeReference<List<Map<String, String>>>() {});
                 entries.forEach(entry ->
                         autoContinueThresholdKeys.add(autoContinueThresholdKey(entry.get("property"), entry.get("value"))));
@@ -753,7 +813,7 @@ final class SmurfVillageLookup {
             return;
         }
         CompletableFuture.runAsync(() -> {
-            synchronized (AUTO_CONTINUE_THRESHOLD_FILE) {
+            synchronized (autoContinueThresholdFile) {
                 try {
                     List<Map<String, String>> entries = new ArrayList<>();
                     for (String key : autoContinueThresholdKeys) {
@@ -763,8 +823,8 @@ final class SmurfVillageLookup {
                         entry.put("value", key.substring(separatorIndex + 1));
                         entries.add(entry);
                     }
-                    AUTO_CONTINUE_THRESHOLD_FILE.getParentFile().mkdirs();
-                    OBJECT_MAPPER.writeValue(AUTO_CONTINUE_THRESHOLD_FILE, entries);
+                    autoContinueThresholdFile.getParentFile().mkdirs();
+                    OBJECT_MAPPER.writeValue(autoContinueThresholdFile, entries);
                 } catch (IOException e) {
                     log.error("Failed to save auto-continue threshold values", e);
                 }

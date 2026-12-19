@@ -100,6 +100,13 @@ public class ViewHelper {
     private static final java.util.Map<String, List<UserNoteFX>> noteCache = new ConcurrentHashMap<>();
     private static final Set<String> noteLoadingInFlight = ConcurrentHashMap.newKeySet();
 
+    /**
+     * Table property holding a {@code UnaryOperator<PlayerFX>} that returns the full account for a row (the row
+     * itself if it already is one) or {@code null} if it cannot be loaded. Called off the FX thread by actions
+     * that store a row, such as Add to Smurf Management. Tables without it store their rows as they are.
+     */
+    public static final String FULL_ACCOUNT_RESOLVER_KEY = "moderatorclient.fullAccountResolver";
+
     private static final DateTimeFormatter DT_DATETIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter DT_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd");
     private static final DateTimeFormatter DT_UID = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
@@ -1141,11 +1148,8 @@ public class ViewHelper {
         });
 
         MenuItem menuItemAddToSmurfManagement = new MenuItem("Add to Smurf Management");
-        menuItemAddToSmurfManagement.setOnAction(action -> {
-            for (PlayerFX playerFX : tableView.getSelectionModel().getSelectedItems()) {
-                saveUserToJsonFile(playerFX, SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, "Manually added via right-click");
-            }
-        });
+        menuItemAddToSmurfManagement.setOnAction(action -> addToSmurfManagement(tableView,
+                List.copyOf(tableView.getSelectionModel().getSelectedItems())));
 
         MenuItem gogLookupMenuItem = new MenuItem("Lookup GogID");
         gogLookupMenuItem.disableProperty().bind(Bindings.createBooleanBinding(() -> {
@@ -1542,6 +1546,49 @@ public class ViewHelper {
     }
 
     /**
+     * Saves the selected rows to Smurf Management. Rows that only carry lookup data are first resolved to the
+     * full account through the table's {@link #FULL_ACCOUNT_RESOLVER_KEY}; an account that cannot be loaded is
+     * reported and not saved, so no entry is written without its name history.
+     */
+    @SuppressWarnings("unchecked")
+    private static void addToSmurfManagement(TableView<PlayerFX> tableView, List<PlayerFX> selected) {
+        String sourceEvent = "Manually added via right-click";
+        java.util.function.UnaryOperator<PlayerFX> resolver =
+                (java.util.function.UnaryOperator<PlayerFX>) tableView.getProperties().get(FULL_ACCOUNT_RESOLVER_KEY);
+        if (resolver == null) {
+            selected.forEach(player -> saveUserToJsonFile(player, SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, sourceEvent));
+            return;
+        }
+        CompletableFuture.supplyAsync(() -> {
+            List<PlayerFX> resolved = new ArrayList<>();
+            List<PlayerFX> failed = new ArrayList<>();
+            for (PlayerFX player : selected) {
+                PlayerFX full = null;
+                try {
+                    full = resolver.apply(player);
+                } catch (RuntimeException e) {
+                    log.warn("Could not load full account {} for Smurf Management", player.getId(), e);
+                }
+                (full != null ? resolved : failed).add(full != null ? full : player);
+            }
+            return new List[]{resolved, failed};
+        }).thenAccept(lists -> Platform.runLater(() -> {
+            List<PlayerFX> resolved = lists[0];
+            List<PlayerFX> failed = lists[1];
+            resolved.forEach(player -> saveUserToJsonFile(player, SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, sourceEvent));
+            if (!failed.isEmpty()) {
+                Alert alert = new Alert(Alert.AlertType.WARNING);
+                alert.setTitle("Add to Smurf Management");
+                alert.setHeaderText("Not added: the full account could not be loaded");
+                alert.setContentText(failed.stream()
+                        .map(player -> player.getLogin() + " (" + player.getId() + ")")
+                        .collect(Collectors.joining("\n")));
+                alert.show();
+            }
+        }));
+    }
+
+    /**
      * Saves or updates a user's data in a JSON file.
      *
      * @param playerFX    The PlayerFX object containing the player data to be saved or updated.
@@ -1710,15 +1757,16 @@ public class ViewHelper {
     }
 
     /**
-     * Bulk equivalent of {@link #saveUserToJsonFile}: applies every entry in {@code playersById} onto the
-     * current on-disk state in a single read + write, instead of one read + write per user. Used by the
-     * "Run Smurf Management" bulk check, whose parallel workers just collect results in memory
-     * (see {@code UserManagementController.runBulkSmurfLookup}) and hand the whole batch here once all of
-     * them are done. Still safe against a concurrent single-item edit/removal (e.g. a moderator editing a
-     * comment mid-run) because it takes the same lock and re-reads the file fresh right before merging.
+     * Refreshes the users in {@code playersById} that are still in the file, in a single read + write instead
+     * of one per user. Used by the "Run Smurf Management" bulk check, whose parallel workers collect results in
+     * memory (see {@code SmurfVillageLookup.runBulk}) and hand the whole batch here once they are done. It takes
+     * the same lock as single edits and re-reads the file right before merging, and it never adds an entry: a
+     * user missing from the file was removed while the run was going, and stays removed.
+     *
+     * @return false if the file could not be read or written
      */
-    public static void applyBulkPlayerUpdates(java.util.Map<String, PlayerFX> playersById, Path pathJson, String sourceEvent) {
-        if (playersById.isEmpty()) return;
+    public static boolean refreshExistingPlayers(java.util.Map<String, PlayerFX> playersById, Path pathJson, String sourceEvent) {
+        if (playersById.isEmpty()) return true;
 
         synchronized (com.faforever.moderatorclient.ui.main_window.SmurfManagementController.SMURF_MANAGEMENT_JSON_LOCK) {
             try {
@@ -1728,21 +1776,21 @@ public class ViewHelper {
 
                 for (java.util.Map.Entry<String, PlayerFX> entry : playersById.entrySet()) {
                     UserDataController existingUser = byId.get(entry.getKey());
-                    UserDataController updatedUser = applyPlayerUpdate(existingUser, entry.getValue(), sourceEvent);
-                    if (existingUser == null) {
-                        jsonUsers.add(updatedUser);
+                    if (existingUser != null) {
+                        applyPlayerUpdate(existingUser, entry.getValue(), sourceEvent);
                     }
                 }
 
                 writeUsersToJsonFile(jsonUsers, pathJson);
             } catch (IOException e) {
                 log.error("Failed bulk update of {}", pathJson, e);
-                return;
+                return false;
             }
         }
 
         smurfManagementController.loadSmurfManagementUsers();
         smurfManagementController.createSmurfManagementTable();
+        return true;
     }
 
     private static final String[] NOTEPAD_PLUS_PLUS_ENV_CANDIDATES = {"ProgramFiles", "ProgramFiles(x86)"};

@@ -36,6 +36,8 @@ public class ExcludedHardwareItemsController implements Controller<VBox> {
     private static final ObjectMapper OBJECT_MAPPER =
             new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
 
+    /** Serializes every read-modify-write of the exclusion file; adds and removals run on background threads. */
+    private static final Object EXCLUDED_ITEMS_FILE_LOCK = new Object();
     private static final File EXCLUDED_ITEMS_FILE =
             ApplicationPaths.resolveConfigurationDirectory().resolve("excluded_items.json").toFile();
 
@@ -218,9 +220,11 @@ public class ExcludedHardwareItemsController implements Controller<VBox> {
 
         CompletableFuture.runAsync(() -> {
             try {
-                List<Map<String, Object>> items = readExcludedItems();
-                items.add(newItem);
-                writeExcludedItems(items);
+                synchronized (EXCLUDED_ITEMS_FILE_LOCK) {
+                    List<Map<String, Object>> items = readExcludedItems();
+                    items.add(newItem);
+                    writeExcludedItems(items);
+                }
                 Platform.runLater(() -> excludedItemsList.add(newItem));
                 log.debug("Added new excluded item: {}", newItem);
             } catch (IOException e) {
@@ -234,13 +238,15 @@ public class ExcludedHardwareItemsController implements Controller<VBox> {
         Map<String, Object> selected = excludedItemsTable.getSelectionModel().getSelectedItem();
         if (selected == null) return;
 
-        List<Map<String, Object>> snapshot = List.copyOf(excludedItemsList);
-
         CompletableFuture.runAsync(() -> {
             try {
-                List<Map<String, Object>> updated = new ArrayList<>(snapshot);
-                updated.remove(selected);
-                writeExcludedItems(updated);
+                // Re-read under the lock: writing back the table's snapshot would drop items another thread
+                // (e.g. a Smurf Village exclusion) added meanwhile.
+                synchronized (EXCLUDED_ITEMS_FILE_LOCK) {
+                    List<Map<String, Object>> updated = readExcludedItems();
+                    updated.remove(selected);
+                    writeExcludedItems(updated);
+                }
                 Platform.runLater(() -> excludedItemsList.remove(selected));
                 log.debug("Removed excluded item: {}", selected);
             } catch (IOException e) {
@@ -258,25 +264,33 @@ public class ExcludedHardwareItemsController implements Controller<VBox> {
         if (!keepReasonFieldCheckBox.isSelected()) reasonField.clear();
     }
 
-    public void saveExcludedItem(Map<String, Object> newItem) {
-        CompletableFuture.runAsync(() -> {
-            try {
+    /**
+     * Adds {@code newItem} unless an item with the same hardware value is already excluded. Blocks until the
+     * file is written, so call it off the FX thread.
+     *
+     * @return whether the value is on the exclusion list now (added, or already there); false if saving failed
+     */
+    public boolean saveExcludedItem(Map<String, Object> newItem) {
+        try {
+            synchronized (EXCLUDED_ITEMS_FILE_LOCK) {
                 List<Map<String, Object>> items = readExcludedItems();
                 boolean exists = items.stream().anyMatch(item ->
                         HARDWARE_KEYS.stream().anyMatch(key ->
                                 newItem.containsKey(key) && newItem.get(key).equals(item.get(key))));
-                if (!exists) {
-                    items.add(newItem);
-                    writeExcludedItems(items);
-                    Platform.runLater(() -> excludedItemsList.add(newItem));
-                    log.debug("Added excluded item via saveExcludedItem: {}", newItem);
-                } else {
-                    log.warn("Excluded item already exists: {}", newItem);
+                if (exists) {
+                    log.debug("Excluded item already exists: {}", newItem);
+                    return true;
                 }
-            } catch (IOException e) {
-                log.error("Failed to save excluded item", e);
+                items.add(newItem);
+                writeExcludedItems(items);
             }
-        });
+            Platform.runLater(() -> excludedItemsList.add(newItem));
+            log.debug("Added excluded item via saveExcludedItem: {}", newItem);
+            return true;
+        } catch (IOException e) {
+            log.error("Failed to save excluded item", e);
+            return false;
+        }
     }
 
     public void updateStatsDisplay() {

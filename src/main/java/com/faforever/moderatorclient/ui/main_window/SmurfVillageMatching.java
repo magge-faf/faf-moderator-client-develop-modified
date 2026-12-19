@@ -21,22 +21,25 @@ final class SmurfVillageMatching {
     private SmurfVillageMatching() {
     }
 
-    /** The queried values {@code player} actually has for {@code attribute}. */
+    /**
+     * The queried values {@code player} has for {@code attribute}. Compared like the API's string filter, which
+     * ignores case, so a combined lookup groups accounts the same way as one request per attribute would.
+     */
     static List<String> matchingValues(PlayerFX player, SmurfLookupAttribute attribute, Collection<String> queriedValues) {
         Set<String> playerValues = attribute.values(player);
         if (playerValues.isEmpty()) {
             return List.of();
         }
         return queriedValues.stream()
-                .filter(playerValues::contains)
+                .filter(value -> playerValues.stream().anyMatch(value::equalsIgnoreCase))
                 .distinct()
                 .toList();
     }
 
     /**
      * Splits a combined lookup result into the accounts matched per attribute, or {@code null} if an account
-     * other than the checked one matches none of the queried values (the server matched it some other way,
-     * e.g. by case), in which case the groups cannot be trusted.
+     * other than the checked one matches none of the queried values (the server matched it in a way this
+     * comparison does not know), in which case the groups cannot be trusted.
      */
     static Map<SmurfLookupAttribute, List<PlayerFX>> groupByMatchedAttribute(
             List<PlayerFX> users, Map<SmurfLookupAttribute, Set<String>> valuesByAttribute, String currentPlayerId) {
