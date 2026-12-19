@@ -40,8 +40,10 @@ import java.nio.channels.ClosedByInterruptException;
 import java.lang.reflect.Array;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CountDownLatch;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 @Service
@@ -167,7 +169,44 @@ public class FafApiCommunicationService {
     private static final int MAX_REQUESTS_PER_MINUTE = 90;
     private static volatile int effectiveMaxRequestsPerMinute = MAX_REQUESTS_PER_MINUTE;
 
+    /** Set while a stoppable job runs on this thread: once it says so, no further request is let through. */
+    private static final ThreadLocal<BooleanSupplier> requestCancellation = new ThreadLocal<>();
+
+    /**
+     * Runs {@code action} with every API request on this thread refused once {@code cancelled} returns true,
+     * including a request still waiting for the budget (wake it with {@link #wakeRequestBudgetWaiters()}).
+     * A refused request throws {@link CancellationException} before it is counted or sent.
+     */
+    public static void runCancellable(BooleanSupplier cancelled, Runnable action) {
+        BooleanSupplier previous = requestCancellation.get();
+        requestCancellation.set(cancelled);
+        try {
+            action.run();
+        } finally {
+            if (previous == null) {
+                requestCancellation.remove();
+            } else {
+                requestCancellation.set(previous);
+            }
+        }
+    }
+
+    /** Wakes requests waiting for the budget, so the ones whose job was stopped end without being sent. */
+    public static void wakeRequestBudgetWaiters() {
+        synchronized (FafApiCommunicationService.class) {
+            FafApiCommunicationService.class.notifyAll();
+        }
+    }
+
+    private static void throwIfRequestCancelled() {
+        BooleanSupplier cancelled = requestCancellation.get();
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            throw new CancellationException("API request not sent: the job was stopped");
+        }
+    }
+
     public static synchronized void checkRateLimit() {
+        throwIfRequestCancelled();
         long currentTime = System.currentTimeMillis();
 
         while (!requestTimestamps.isEmpty() && currentTime - requestTimestamps.peek() > ONE_MINUTE_IN_MILLIS) {
@@ -187,6 +226,7 @@ public class FafApiCommunicationService {
                     throw new IllegalStateException("Interrupted while waiting for the API request budget", e);
                 }
             }
+            throwIfRequestCancelled();
             currentTime = System.currentTimeMillis();
             while (!requestTimestamps.isEmpty() && currentTime - requestTimestamps.peek() > ONE_MINUTE_IN_MILLIS) {
                 requestTimestamps.poll();

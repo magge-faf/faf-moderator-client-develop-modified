@@ -106,6 +106,8 @@ import javafx.scene.control.ButtonType;
 public class UserManagementController implements Controller<SplitPane> {
     private static final int DEFAULT_BULK_SMURF_LOOKUP_PARALLELISM = 10;
     private static final int MAX_BULK_SMURF_LOOKUP_PARALLELISM = 10;
+    private static final String SMURF_LOOKUP_ALREADY_RUNNING =
+            "A Smurf Village lookup is still running; stop it or wait until it is done.";
 
     @FXML
     public Button checkTemporaryBansButton;
@@ -1463,18 +1465,24 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     public void handleCheckSmurfManagementAccounts() {
-        smurfOutputTextArea.setText("");
         processBannedUsers(SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, smurfManagementProgressLabel, "smurf management");
     }
 
     private void processBannedUsers(Path filePath, Label progressLabel, String taskName) {
+        if (!smurfVillageLookup.tryBeginRun()) {
+            progressLabel.setText(SMURF_LOOKUP_ALREADY_RUNNING);
+            return;
+        }
+        if ("smurf management".equals(taskName)) {
+            smurfOutputTextArea.setText("");
+        }
         captureSmurfCheckSettings(false);
         clearUserSearchResults();
         resetPreviousStateSmurfVillageLookup();
-        smurfVillageLookup.clearStopRequest();
         Set<String> userIds = bansController.loadExistingBannedUserIds(filePath);
 
         if (userIds.isEmpty()) {
+            smurfVillageLookup.endRun();
             Platform.runLater(() -> progressLabel.setText("Sync in banTab first."));
             return;
         }
@@ -1486,8 +1494,12 @@ public class UserManagementController implements Controller<SplitPane> {
             @Override
             protected SmurfVillageLookup.BulkResult call() throws InterruptedException {
                 startTime = System.currentTimeMillis();
-                return smurfVillageLookup.runBulk(userIds, "smurf management".equals(taskName), processedCount,
-                        text -> Platform.runLater(() -> progressLabel.setText(text)), this::isCancelled);
+                try {
+                    return smurfVillageLookup.runBulk(userIds, "smurf management".equals(taskName), processedCount,
+                            text -> Platform.runLater(() -> progressLabel.setText(text)), this::isCancelled);
+                } finally {
+                    smurfVillageLookup.endRun();
+                }
             }
 
             @Override
@@ -1923,6 +1935,10 @@ public class UserManagementController implements Controller<SplitPane> {
 
     private void resetPreviousStateSmurfVillageLookup() {
         smurfVillageLookup.reset();
+        resetSmurfVillageStatusText();
+    }
+
+    private void resetSmurfVillageStatusText() {
         statusTextFieldProcessingPlayerID.setText("Status");
         statusTextFieldProcessingItem.setText("Detailed Status Information");
     }
@@ -1942,6 +1958,10 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     private void startSmurfVillageLookup(boolean forceEnableAllSettings) {
+        if (!smurfVillageLookup.tryBeginRun()) {
+            smurfOutputTextArea.appendText("\n" + SMURF_LOOKUP_ALREADY_RUNNING + "\n");
+            return;
+        }
         captureSmurfCheckSettings(forceEnableAllSettings);
         clearUserSearchResults();
 
@@ -1950,7 +1970,16 @@ public class UserManagementController implements Controller<SplitPane> {
         Task<Void> task = new Task<>() {
             @Override
             protected Void call() {
-                smurfVillageLookup.clearStopRequest();
+                try {
+                    return lookupInput();
+                } finally {
+                    // Forget this run's checked values before another run may start.
+                    smurfVillageLookup.reset();
+                    smurfVillageLookup.endRun();
+                }
+            }
+
+            private Void lookupInput() {
                 smurfOutputTextArea.setText("");
                 String lookupInput = smurfVillageLookupTextField.getText().trim();
 
@@ -2008,7 +2037,7 @@ public class UserManagementController implements Controller<SplitPane> {
             protected void succeeded() {
                 Platform.runLater(() -> {
                     setStatusDone();
-                    resetPreviousStateSmurfVillageLookup();
+                    resetSmurfVillageStatusText();
 
                     LocalDateTime now = LocalDateTime.now();
                     DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -2213,7 +2242,6 @@ public class UserManagementController implements Controller<SplitPane> {
     private String currentLoginText = "";
 
     public void checkRecentAccountsForSmurfs() {
-        smurfOutputTextArea.setText("");
         int daysBack;
         try {
             daysBack = Integer.parseInt(daysToCheckRecentAccountsTextField.getText().trim());
@@ -2221,6 +2249,11 @@ public class UserManagementController implements Controller<SplitPane> {
             statusTextRecentAccountsForSmurfs.setText("Invalid number format for days.");
             return;
         }
+        if (!smurfVillageLookup.tryBeginRun()) {
+            statusTextRecentAccountsForSmurfs.setText(SMURF_LOOKUP_ALREADY_RUNNING);
+            return;
+        }
+        smurfOutputTextArea.setText("");
 
         SmurfLookupSettings settings = captureSmurfCheckSettings(false);
         smurfVillageLookup.configure(settings.withSuppressCleanOutput(true), readBulkSmurfLookupParallelism());
@@ -2239,13 +2272,29 @@ public class UserManagementController implements Controller<SplitPane> {
 
             @Override
             protected SmurfVillageLookup.BulkResult call() throws InterruptedException {
-                smurfVillageLookup.clearStopRequest();
+                try {
+                    return checkRecentAccounts();
+                } finally {
+                    smurfVillageLookup.endRun();
+                }
+            }
 
+            private SmurfVillageLookup.BulkResult checkRecentAccounts() throws InterruptedException {
                 LocalDate cutoffDate = LocalDate.now().minusDays(finalDaysBack - 1);
                 Instant cutoff = cutoffDate.atStartOfDay(ZoneId.systemDefault()).toInstant();
                 log.debug("Cutoff date: {}", cutoff);
 
-                List<PlayerFX> accounts = userService.findRecentlyActiveLatestRegistrations(cutoff);
+                // Stop also ends this lookup: a request it has not sent yet is not sent.
+                java.util.concurrent.atomic.AtomicReference<List<PlayerFX>> found =
+                        new java.util.concurrent.atomic.AtomicReference<>(List.of());
+                try {
+                    FafApiCommunicationService.runCancellable(
+                            () -> isCancelled() || smurfVillageLookup.isCancelRequested(),
+                            () -> found.set(userService.findRecentlyActiveLatestRegistrations(cutoff)));
+                } catch (java.util.concurrent.CancellationException e) {
+                    return new SmurfVillageLookup.BulkResult(true, false);
+                }
+                List<PlayerFX> accounts = found.get();
 
                 if (accounts.isEmpty()) {
                     Platform.runLater(() -> statusTextRecentAccountsForSmurfs.setText("No accounts found."));

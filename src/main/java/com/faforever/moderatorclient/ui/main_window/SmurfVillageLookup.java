@@ -1,5 +1,6 @@
 package com.faforever.moderatorclient.ui.main_window;
 
+import com.faforever.moderatorclient.api.FafApiCommunicationService;
 import com.faforever.moderatorclient.api.domain.UserService;
 import com.faforever.moderatorclient.config.ApplicationPaths;
 import com.faforever.moderatorclient.ui.ViewHelper;
@@ -96,6 +97,8 @@ final class SmurfVillageLookup {
      */
     private final Map<SmurfLookupAttribute, Map<String, CompletableFuture<Boolean>>> valueClaims =
             new EnumMap<>(SmurfLookupAttribute.class);
+    /** One run at a time: a second run would reset the first one's checked values and stop state. */
+    private final java.util.concurrent.atomic.AtomicBoolean runActive = new java.util.concurrent.atomic.AtomicBoolean();
     private final Set<String> autoContinueThresholdKeys = ConcurrentHashMap.newKeySet();
     /** Collects one account's log on its worker thread, so parallel lookups print whole blocks. */
     private final ThreadLocal<StringBuilder> logBuffer = new ThreadLocal<>();
@@ -145,10 +148,22 @@ final class SmurfVillageLookup {
         paused = false;
     }
 
-    /** Clears a previous stop or cancel before a new run starts. */
-    void clearStopRequest() {
+    /**
+     * Starts a run and clears the previous run's stop and cancel; call {@link #endRun()} when it is over.
+     *
+     * @return false if a run is still active; then nothing changes and the caller must not start
+     */
+    boolean tryBeginRun() {
+        if (!runActive.compareAndSet(false, true)) {
+            return false;
+        }
         cancelRequested = false;
         cancelNoticeShown.set(false);
+        return true;
+    }
+
+    void endRun() {
+        runActive.set(false);
     }
 
     /** @return whether the lookup is paused now */
@@ -168,16 +183,23 @@ final class SmurfVillageLookup {
         return nowPaused;
     }
 
+    /**
+     * Ends the run: workers waiting for a pause, a threshold prompt or the API request budget wake up and send
+     * nothing more. Requests already sent are not interrupted and complete.
+     */
     void stop() {
-        synchronized (pauseLock) {
-            paused = false;
-            cancelRequested = true;
-            pauseLock.notifyAll();
+        requestStop();
+    }
+
+    /** "Cancel Process" in the threshold prompt: ends the run like {@link #stop()}. */
+    private void cancelFromPrompt() {
+        if (requestStop()) {
+            view.pauseCleared();
         }
     }
 
-    /** "Cancel Process" in the threshold prompt: ends the run and wakes workers waiting on a pause. */
-    private void cancelFromPrompt() {
+    /** @return whether the run was paused */
+    private boolean requestStop() {
         boolean wasPaused;
         synchronized (pauseLock) {
             wasPaused = paused;
@@ -185,9 +207,11 @@ final class SmurfVillageLookup {
             cancelRequested = true;
             pauseLock.notifyAll();
         }
-        if (wasPaused) {
-            view.pauseCleared();
+        synchronized (thresholdPromptLock) {
+            thresholdPromptLock.notifyAll();
         }
+        FafApiCommunicationService.wakeRequestBudgetWaiters();
+        return wasPaused;
     }
 
     boolean isCancelRequested() {
@@ -212,10 +236,17 @@ final class SmurfVillageLookup {
      *                    fetched again; {@code null} to fetch it
      */
     void lookup(String playerId, PlayerFX knownPlayer) {
-        String lookupOutput = captureOutput(() -> lookupAccount(playerId, knownPlayer));
-        if (!lookupOutput.isEmpty()) {
-            output(lookupOutput);
-        }
+        runStoppable(() -> {
+            String lookupOutput = captureOutput(() -> lookupAccount(playerId, knownPlayer));
+            if (!lookupOutput.isEmpty()) {
+                output(lookupOutput);
+            }
+        });
+    }
+
+    /** Runs {@code action} with its API requests refused once the run is stopped, even while they wait for the budget. */
+    private void runStoppable(Runnable action) {
+        FafApiCommunicationService.runCancellable(() -> cancelRequested, action);
     }
 
     /**
@@ -265,13 +296,15 @@ final class SmurfVillageLookup {
                         return;
                     }
                     try {
-                        if (saveToSmurfManagement && waitUntilLookupMayContinue()) {
-                            PlayerFX playerFX = findFullAccount(userId);
-                            if (playerFX != null) {
-                                refreshedPlayers.put(userId, playerFX);
+                        runStoppable(() -> {
+                            if (saveToSmurfManagement && waitUntilLookupMayContinue()) {
+                                PlayerFX playerFX = findFullAccount(userId);
+                                if (playerFX != null) {
+                                    refreshedPlayers.put(userId, playerFX);
+                                }
                             }
-                        }
-                        lookup(userId, account.getValue());
+                            lookup(userId, account.getValue());
+                        });
                         onChecked.accept(account);
                     } catch (RuntimeException e) {
                         if (!isUserCancellation(e)) {
@@ -287,13 +320,10 @@ final class SmurfVillageLookup {
             }
             executor.shutdown();
             while (!executor.awaitTermination(200, TimeUnit.MILLISECONDS)) {
-                if (taskCancelled.getAsBoolean()) {
-                    cancelRequested = true;
-                }
-                if (cancelRequested) {
-                    // Wakes workers waiting for the API request budget or a pause, so nothing is sent after
-                    // Stop; a request already on the wire still completes.
-                    executor.shutdownNow();
+                if (taskCancelled.getAsBoolean() && !cancelRequested) {
+                    // Workers are not interrupted: queued ones return at once, waiting ones wake and send
+                    // nothing, and a request already on the wire still completes.
+                    requestStop();
                 }
             }
         } finally {
@@ -328,6 +358,7 @@ final class SmurfVillageLookup {
             userFoundList = List.of(knownPlayer);
         } else {
             if (!waitUntilLookupMayContinue()) {
+                showCancelNotice();
                 return;
             }
             userFoundList = userService.findUsersForSmurfLookup("id", List.of(playerId), Integer.MAX_VALUE);
@@ -761,7 +792,9 @@ final class SmurfVillageLookup {
             List<PlayerFX> results = userService.findUsersByAttribute("id", userId);
             return results.isEmpty() ? null : results.getFirst();
         } catch (Exception e) {
-            log.error("Error finding user ID {}", userId, e);
+            if (!isUserCancellation(e)) {
+                log.error("Error finding user ID {}", userId, e);
+            }
             return null;
         }
     }
@@ -778,7 +811,7 @@ final class SmurfVillageLookup {
             }
 
             synchronized (thresholdPromptLock) {
-                while (thresholdPromptOpen) {
+                while (thresholdPromptOpen && !cancelRequested) {
                     thresholdPromptLock.wait();
                 }
             }
@@ -795,8 +828,11 @@ final class SmurfVillageLookup {
                                                    String currentPlayerId) {
         try {
             synchronized (thresholdPromptLock) {
-                while (thresholdPromptOpen) {
+                while (thresholdPromptOpen && !cancelRequested) {
                     thresholdPromptLock.wait();
+                }
+                if (cancelRequested) {
+                    return ThresholdChoice.CANCEL;
                 }
                 thresholdPromptOpen = true;
             }

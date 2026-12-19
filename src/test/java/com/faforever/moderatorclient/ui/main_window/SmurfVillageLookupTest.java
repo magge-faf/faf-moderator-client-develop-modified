@@ -144,7 +144,20 @@ class SmurfVillageLookupTest {
 
         assertThat(lookup.isCancelRequested(), is(true));
         assertThat(view.accounts, is(List.of()));
-        lookup.clearStopRequest();
+        assertThat(lookup.tryBeginRun(), is(true));
+        assertThat(lookup.isCancelRequested(), is(false));
+    }
+
+    @Test
+    void aSecondRunCannotStartOrClearTheStopOfTheFirst() {
+        assertThat(lookup.tryBeginRun(), is(true));
+        lookup.stop();
+
+        assertThat(lookup.tryBeginRun(), is(false));
+        assertThat(lookup.isCancelRequested(), is(true));
+
+        lookup.endRun();
+        assertThat(lookup.tryBeginRun(), is(true));
         assertThat(lookup.isCancelRequested(), is(false));
     }
 
@@ -181,6 +194,7 @@ class SmurfVillageLookupTest {
             return List.of();
         });
         lookup.configure(hashAndIp(10, false), 2);
+        lookup.tryBeginRun();
 
         lookup.runBulk(accounts, false, new AtomicInteger(), progress -> {}, () -> false, checked -> {});
 
@@ -243,7 +257,7 @@ class SmurfVillageLookupTest {
             return List.of();
         });
         lookup.configure(hashAndIp(10, false), 1);
-        lookup.clearStopRequest();
+        lookup.tryBeginRun();
 
         SmurfVillageLookup.BulkResult result = lookup.runBulk(accounts, false, new AtomicInteger(),
                 progress -> {}, () -> false, checked -> {});
