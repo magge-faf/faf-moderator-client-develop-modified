@@ -28,6 +28,8 @@ import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.ui.*;
 import com.faforever.moderatorclient.ui.domain.BanInfoFX;
 import com.faforever.moderatorclient.ui.domain.GameFX;
+import com.faforever.moderatorclient.ui.domain.GamePlayerStatsFX;
+import com.faforever.moderatorclient.mapstruct.GamePlayerStatsMapper;
 import com.faforever.moderatorclient.ui.domain.MapVersionFX;
 import com.faforever.moderatorclient.ui.domain.ModerationReportFX;
 import com.faforever.moderatorclient.ui.domain.PlayerFX;
@@ -163,6 +165,9 @@ public class ModerationReportController implements Controller<Region> {
             .build();
     private final BanService banService;
     private final UserService userService;
+    private final GamePlayerStatsMapper gamePlayerStatsMapper;
+    /** Team of each player of the selected report's game, by player id; filled once the game's players load. */
+    private final Map<String, Byte> teamsOfCurrentlySelectedReportGame = new HashMap<>();
     private final ReplayStorageService replayStorageService;
     private final ReplayLauncher replayLauncher;
     private final ReplayPausePointService replayPausePointService;
@@ -1463,6 +1468,7 @@ public class ModerationReportController implements Controller<Region> {
         styleReportAccountButton(createReportForumOffenderButton, "Offender");
         accountPlayersOfCurrentlySelectedReport.clear();
         reportedPlayersOfCurrentlySelectedReport.clear();
+        teamsOfCurrentlySelectedReportGame.clear();
     }
 
     private void resetGameButtonsToInvalidState() {
@@ -1490,22 +1496,22 @@ public class ModerationReportController implements Controller<Region> {
                 playerFX -> ViewHelper.loadForceRenameDialog(uiService, playerFX), false, fafApiCommunicationService, userService, uiService, null);
         TableColumn<PlayerFX, String> roleColumn = new TableColumn<>("Role");
         roleColumn.setId("Role");
-        roleColumn.setCellValueFactory(param -> new SimpleStringProperty(getReportAccountRole(param.getValue())));
+        roleColumn.setCellValueFactory(param -> new SimpleStringProperty(getReportAccountRoleText(param.getValue())));
         roleColumn.setCellFactory(param -> new TableCell<>() {
             @Override
-            protected void updateItem(String role, boolean empty) {
-                super.updateItem(role, empty);
-                if (empty || role == null) {
+            protected void updateItem(String roleText, boolean empty) {
+                super.updateItem(roleText, empty);
+                if (empty || roleText == null || getTableRow() == null) {
                     setText(null);
                     setStyle("");
                     return;
                 }
 
-                setText(role);
-                setStyle(getReportAccountRoleTextStyle(role));
+                setText(roleText);
+                setStyle(getReportAccountRoleTextStyle(getReportAccountRole(getTableRow().getItem())));
             }
         });
-        roleColumn.setPrefWidth(90);
+        roleColumn.setPrefWidth(130);
         reportedPlayerTableView.getColumns().addFirst(roleColumn);
         reportedPlayerTableView.getColumns().add(createReportAccountBanColumn());
         reportedPlayerTableView.getColumns().add(createReportAccountRecentBansColumn());
@@ -1566,8 +1572,14 @@ public class ModerationReportController implements Controller<Region> {
                 int banEventCount = item.getBans().size();
                 Button button = new Button("Show (" + banEventCount + " events)");
                 button.setMaxWidth(Double.MAX_VALUE);
-                button.setDisable(countRecentBanEventsForSelectedReport() == 0);
-                button.setOnAction(event -> showRecentBansForSelectedReport());
+                if ("Player".equals(getReportAccountRole(item))) {
+                    // a player outside the report gets a dialog of their own bans only
+                    button.setDisable(banEventCount == 0);
+                    button.setOnAction(event -> showRecentBansOfPlayer(item));
+                } else {
+                    button.setDisable(countRecentBanEventsForSelectedReport() == 0);
+                    button.setOnAction(event -> showRecentBansForSelectedReport());
+                }
                 setGraphic(button);
             }
         });
@@ -1576,6 +1588,7 @@ public class ModerationReportController implements Controller<Region> {
 
     private int countRecentBanEventsForSelectedReport() {
         return accountPlayersOfCurrentlySelectedReport.stream()
+                .filter(player -> !"Player".equals(getReportAccountRole(player)))
                 .map(PlayerFX::getBans)
                 .filter(Objects::nonNull)
                 .mapToInt(List::size)
@@ -1594,11 +1607,21 @@ public class ModerationReportController implements Controller<Region> {
         HBox content = new HBox(8,
                 createRecentBansPane("Reporter", getPlayerRepresentationOrNA(reporter), Color.LIGHTBLUE, reporterBans),
                 createRecentBansPane("Offender", getOffenderRecentBansTitle(), Color.LIGHTCORAL, offenderBans));
+        showRecentBansDialog("Recent bans - selected report", content);
+    }
+
+    private void showRecentBansOfPlayer(PlayerFX player) {
+        HBox content = new HBox(8, createRecentBansPane(getReportAccountRoleText(player),
+                getPlayerRepresentationOrNA(player), Color.LIGHTGRAY, createSortedRecentBans(player.getBans())));
+        showRecentBansDialog("Recent bans - " + getPlayerRepresentationOrNA(player), content);
+    }
+
+    private void showRecentBansDialog(String title, HBox content) {
         content.setPadding(new Insets(8));
 
         Stage dialog = new Stage();
         dialog.initModality(Modality.NONE);
-        dialog.setTitle("Recent bans - selected report");
+        dialog.setTitle(title);
         LocalPreferences.TabReports tabReports = localPreferences.getTabReports();
         Scene scene = new Scene(content);
         applyCurrentTheme(scene);
@@ -1896,6 +1919,7 @@ public class ModerationReportController implements Controller<Region> {
         reportedPlayersOfCurrentlySelectedReport.setAll(reportedUsers);
         accountPlayersOfCurrentlySelectedReport.setAll(getReportAccountRows(newValue));
         currentlySelectedItemNotNull = newValue;
+        loadOtherPlayersOfReportGame(newValue);
         // without auto-load nothing reloads the logs, so the previous report's parts must not stay copyable
         if (!Objects.equals(aiReportId, newValue.getId())) {
             resetCopyAllForAi();
@@ -1961,6 +1985,55 @@ public class ModerationReportController implements Controller<Region> {
         return accountRows;
     }
 
+    /** Adds the game's other players under the reporter and offender, so unreported players can be banned too. */
+    private void loadOtherPlayersOfReportGame(ModerationReportFX report) {
+        teamsOfCurrentlySelectedReportGame.clear();
+        if (report.getGame() == null || report.getGame().getId() == null) {
+            return;
+        }
+        String reportId = report.getId();
+        String gameId = report.getGame().getId();
+        BACKGROUND_EXECUTOR.submit(() -> {
+            List<GamePlayerStatsFX> gamePlayers;
+            try {
+                gamePlayers = gamePlayerStatsMapper.map(userService.getGamePlayersWithBans(gameId));
+            } catch (RuntimeException e) {
+                log.warn("Could not load the players of game {} for report {}", gameId, reportId, e);
+                return;
+            }
+            Platform.runLater(() -> {
+                // a slow game load must not add its players to a report selected since
+                if (currentlySelectedItemNotNull == null || !Objects.equals(currentlySelectedItemNotNull.getId(), reportId)) {
+                    return;
+                }
+                teamsOfCurrentlySelectedReportGame.clear();
+                for (GamePlayerStatsFX gamePlayer : gamePlayers) {
+                    if (gamePlayer.getPlayer() != null && gamePlayer.getTeam() != null) {
+                        teamsOfCurrentlySelectedReportGame.put(gamePlayer.getPlayer().getId(), gamePlayer.getTeam());
+                    }
+                }
+                Set<String> listedPlayerIds = accountPlayersOfCurrentlySelectedReport.stream()
+                        .map(PlayerFX::getId)
+                        .collect(Collectors.toSet());
+                accountPlayersOfCurrentlySelectedReport.addAll(otherPlayersByTeam(gamePlayers, listedPlayerIds));
+                reportedPlayerTableView.refresh();
+            });
+        });
+    }
+
+    /** Human players not yet listed, by team and then name, each player once. */
+    static List<PlayerFX> otherPlayersByTeam(List<GamePlayerStatsFX> gamePlayers, Set<String> listedPlayerIds) {
+        Set<String> seenPlayerIds = new HashSet<>(listedPlayerIds);
+        return gamePlayers.stream()
+                .filter(gamePlayer -> !gamePlayer.isAi() && gamePlayer.getPlayer() != null)
+                .sorted(Comparator.comparing(GamePlayerStatsFX::getTeam, Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(gamePlayer -> Objects.toString(gamePlayer.getPlayer().getLogin(), ""),
+                                String.CASE_INSENSITIVE_ORDER))
+                .map(GamePlayerStatsFX::getPlayer)
+                .filter(player -> seenPlayerIds.add(player.getId()))
+                .toList();
+    }
+
     private String getReportAccountRole(PlayerFX player) {
         if (player == null || currentlySelectedItemNotNull == null) {
             return "";
@@ -1970,8 +2043,22 @@ public class ModerationReportController implements Controller<Region> {
         if (reporter != null && Objects.equals(reporter.getId(), player.getId())) {
             return "Reporter";
         }
+        if (reportedPlayersOfCurrentlySelectedReport.stream()
+                .anyMatch(offender -> Objects.equals(offender.getId(), player.getId()))) {
+            return "Offender";
+        }
 
-        return "Offender";
+        return "Player";
+    }
+
+    /** The role, with the player's team once the game's players have loaded. */
+    private String getReportAccountRoleText(PlayerFX player) {
+        String role = getReportAccountRole(player);
+        Byte team = player == null ? null : teamsOfCurrentlySelectedReportGame.get(player.getId());
+        if (team == null) {
+            return role;
+        }
+        return "Player".equals(role) ? "Team " + team : role + " (Team " + team + ")";
     }
 
     private String getReportAccountRoleTextStyle(String role) {
