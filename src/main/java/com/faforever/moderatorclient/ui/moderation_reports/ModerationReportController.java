@@ -1051,15 +1051,22 @@ public class ModerationReportController implements Controller<Region> {
                             Long offenderTotalReportCountDiscarded = offendersDiscardedReports.getOrDefault(offenderUsername, 0L);
                             Long offenderTotalReportCountProcessing = offendersProcessingReports.getOrDefault(offenderUsername, 0L);
 
-                            Optional<OffsetDateTime> maxCreateTime = reports.stream()
+                            Optional<ModerationReportFX> latestReport = reports.stream()
+                                    .filter(report -> report.getCreateTime() != null)
                                     .filter(report -> report.getReportedUsers().stream()
                                             .anyMatch(user -> user.getRepresentation().equals(offenderUsername)))
-                                    .map(ModerationReportFX::getCreateTime)
-                                    .max(Comparator.naturalOrder());
+                                    .max(Comparator.comparing(ModerationReportFX::getCreateTime));
 
-                            if (maxCreateTime.isPresent()) {
-                                LocalDateTime lastReported = maxCreateTime.get().toLocalDateTime();
+                            if (latestReport.isPresent()) {
+                                LocalDateTime lastReported = latestReport.get().getCreateTime().toLocalDateTime();
+                                // the reporters behind the Current Offense Count, i.e. the open reports
+                                List<ModerationReportFX> awaitingReportsOfOffender = reports.stream()
+                                        .filter(report -> report.getReportStatus() == ModerationReportStatus.AWAITING)
+                                        .filter(report -> report.getReportedUsers().stream()
+                                                .anyMatch(user -> user.getRepresentation().equals(offenderUsername)))
+                                        .toList();
                                 return new Offender(
+                                        formatReporters(awaitingReportsOfOffender),
                                         offenderUsername,
                                         offenderReportCount != null ? offenderReportCount.intValue() : 0,
                                         offenderTotalReportCountCompleted != null ? offenderTotalReportCountCompleted.intValue() : 0,
@@ -1076,6 +1083,7 @@ public class ModerationReportController implements Controller<Region> {
 
                 Platform.runLater(() -> {
                     mostReportedAccountsTableView.setItems(FXCollections.observableArrayList(offenders));
+                    showFullReportersOnHover();
 
                     mostReportedAccountsTableView.getSelectionModel().selectedItemProperty().addListener((obs, oldSelection, newSelection) -> {
                         if (newSelection != null) {
@@ -1102,6 +1110,45 @@ public class ModerationReportController implements Controller<Region> {
             }
         };
         BACKGROUND_EXECUTOR.submit(task);
+    }
+
+    /** A long reporter list does not fit the column, so the cell's tooltip shows all of it. */
+    @SuppressWarnings("unchecked")
+    private void showFullReportersOnHover() {
+        mostReportedAccountsTableView.getColumns().stream()
+                .filter(column -> "Reporters".equals(column.getText()))
+                .findFirst()
+                .ifPresent(column -> ((TableColumn<Offender, String>) column).setCellFactory(param -> new TableCell<>() {
+                    @Override
+                    protected void updateItem(String reporters, boolean empty) {
+                        super.updateItem(reporters, empty);
+                        setText(empty ? null : reporters);
+                        setTooltip(empty || reporters == null || reporters.isEmpty() ? null : new Tooltip(reporters));
+                    }
+                }));
+    }
+
+    /** Each reporter once, most reports first, then most recent: "A ×3, B, C". */
+    static String formatReporters(List<ModerationReportFX> reports) {
+        Map<String, Long> reportCounts = new HashMap<>();
+        Map<String, OffsetDateTime> latestReportTimes = new HashMap<>();
+        for (ModerationReportFX report : reports) {
+            if (report.getReporter() == null || report.getReporter().getLogin() == null) {
+                continue;
+            }
+            String reporter = report.getReporter().getLogin();
+            reportCounts.merge(reporter, 1L, Long::sum);
+            if (report.getCreateTime() != null) {
+                latestReportTimes.merge(reporter, report.getCreateTime(),
+                        (a, b) -> a.isAfter(b) ? a : b);
+            }
+        }
+        return reportCounts.keySet().stream()
+                .sorted(Comparator.<String, Long>comparing(reportCounts::get).reversed()
+                        .thenComparing(latestReportTimes::get, Comparator.nullsLast(Comparator.reverseOrder()))
+                        .thenComparing(String.CASE_INSENSITIVE_ORDER))
+                .map(reporter -> reportCounts.get(reporter) > 1 ? reporter + " ×" + reportCounts.get(reporter) : reporter)
+                .collect(Collectors.joining(", "));
     }
 
     public void onModeratorEventsReplayIdButton() {
@@ -1416,6 +1463,7 @@ public class ModerationReportController implements Controller<Region> {
     public static class Offender {
         private static final DateTimeFormatter LAST_REPORTED_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
+        private final String reporters;
         private final StringProperty player;
         private final Integer currentOffenseCount;
         private final Integer totalOffenseCountCompleted;
@@ -1424,13 +1472,15 @@ public class ModerationReportController implements Controller<Region> {
         @Getter(AccessLevel.NONE)
         private LocalDateTime lastReported;
 
-        public Offender(String player,
+        public Offender(String reporters,
+                        String player,
                         int offenseCount,
                         int totalOffenseCountCompleted,
                         int totalOffenseCountDiscarded,
                         int totalOffenseCountProcessing,
                         LocalDateTime lastReported) {
 
+            this.reporters = reporters;
             this.player = new SimpleStringProperty(player);
             this.currentOffenseCount = offenseCount;
             this.totalOffenseCountCompleted = totalOffenseCountCompleted;

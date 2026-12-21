@@ -1,9 +1,12 @@
 package com.faforever.moderatorclient.ui.moderation_reports;
 
 import com.faforever.moderatorclient.ui.domain.GamePlayerStatsFX;
+import com.faforever.moderatorclient.ui.domain.ModerationReportFX;
 import com.faforever.moderatorclient.ui.domain.PlayerFX;
 import org.junit.jupiter.api.Test;
 
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
 
@@ -39,5 +42,26 @@ class ReportGamePlayersTest {
                 .toList();
 
         assertEquals(List.of("figga", "Neogun", "Replycator", "NoTeam"), logins);
+    }
+
+    private static ModerationReportFX report(String reporterLogin, int day) {
+        PlayerFX reporter = new PlayerFX();
+        reporter.setLogin(reporterLogin);
+        ModerationReportFX report = new ModerationReportFX();
+        report.setReporter(reporter);
+        report.setCreateTime(OffsetDateTime.of(2026, 12, day, 12, 0, 0, 0, ZoneOffset.UTC));
+        return report;
+    }
+
+    @Test
+    void listsEachReporterOnceWithMostReportsFirst() {
+        List<ModerationReportFX> reports = List.of(
+                report("Rogerstalker", 1),
+                report("Kaynaa", 2),
+                report("Rogerstalker", 3),
+                report("Licious", 5),
+                report("Rogerstalker", 4));
+
+        assertEquals("Rogerstalker ×3, Licious, Kaynaa", ModerationReportController.formatReporters(reports));
     }
 }
