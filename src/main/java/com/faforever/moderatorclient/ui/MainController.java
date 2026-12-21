@@ -585,7 +585,11 @@ public class MainController implements Controller<TabPane>, DisposableBean {
         } else {
             log.warn("Local preferences were not saved successfully.");
         }
-        if (localPreferences.getTabSettings().isAutomaticConfigurationBackupsOnExitCheckBox()) {
+        if (com.faforever.moderatorclient.config.ConfigurationBackups.pendingRestore(
+                com.faforever.moderatorclient.config.ApplicationPaths.resolveWorkingDirectory()).isPresent()) {
+            // a new slot could replace the backup that is about to be restored; the restore backs up the config itself
+            log.info("Skipping the configuration backup on exit: a config restore runs at the next start.");
+        } else if (localPreferences.getTabSettings().isAutomaticConfigurationBackupsOnExitCheckBox()) {
             try {
                 log.info("Backing up configuration folder on application exit.");
                 applicationUpdateService.createConfigurationBackupArchive();

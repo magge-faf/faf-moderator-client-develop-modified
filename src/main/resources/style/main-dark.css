@@ -222,6 +222,28 @@
     -fx-text-fill: derive(lightgray, -8%);
 }
 
+/* Config backup history in Settings */
+.config-backup-row {
+    -fx-padding: 6 4 6 4;
+    -fx-border-color: transparent transparent derive(-fx-base, 22%) transparent;
+}
+
+.config-backup-title {
+    -fx-font-weight: bold;
+}
+
+.config-backup-tag {
+    -fx-padding: 1 6 1 6;
+    -fx-background-color: derive(-fx-base, 22%);
+    -fx-background-radius: 3;
+    -fx-font-size: 11px;
+}
+
+.config-backup-tag-locked {
+    -fx-background-color: derive(steelblue, -20%);
+    -fx-text-fill: white;
+}
+
 .settings-status {
     -fx-text-fill: derive(lightgray, -10%);
 }

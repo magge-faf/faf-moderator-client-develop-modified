@@ -1,7 +1,9 @@
 package com.faforever.moderatorclient;
 
 import com.faforever.moderatorclient.api.FafApiCommunicationService;
+import com.faforever.moderatorclient.config.ApplicationPaths;
 import com.faforever.moderatorclient.config.ApplicationProperties;
+import com.faforever.moderatorclient.config.ConfigurationBackups;
 import com.faforever.moderatorclient.config.ApplicationVersion;
 import com.faforever.moderatorclient.config.local.LocalPreferences;
 import com.faforever.moderatorclient.config.local.LocalPreferencesReaderWriter;
@@ -68,6 +70,12 @@ public class FafModeratorClientApplication extends Application {
 
     @Override
     public void init() {
+        // Before anything reads the config: the restore was queued because the running client writes it on exit
+        try {
+            ConfigurationBackups.applyPendingRestore(ApplicationPaths.resolveWorkingDirectory());
+        } catch (IOException | RuntimeException e) {
+            log.error("Could not restore the scheduled config backup; the current config is kept", e);
+        }
         SpringApplication app = new SpringApplication(FafModeratorClientApplication.class);
         app.setHeadless(false);
         applicationContext = app.run();

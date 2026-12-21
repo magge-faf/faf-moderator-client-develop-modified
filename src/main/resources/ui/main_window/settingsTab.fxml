@@ -157,6 +157,10 @@
                     <Label fx:id="updateBackupFolderDefaultLabel" styleClass="settings-help" text="" wrapText="true"/>
                     <Label fx:id="updateBackupFolderInfoLabel" styleClass="settings-status" text="Stored backups: 0.00 MB across 0 files." wrapText="true"/>
                     <Label fx:id="updateBackupFolderStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
+                    <HBox spacing="10" alignment="CENTER_LEFT" styleClass="settings-action-row">
+                        <Button mnemonicParsing="false" onAction="#onShowConfigBackupHistory" text="Backup History..."/>
+                        <Label fx:id="configBackupSummaryLabel" styleClass="settings-status" text="" wrapText="true"/>
+                    </HBox>
                     <Separator/>
                     <Label styleClass="settings-section-title" text="Updater Data"/>
                     <Label fx:id="updaterDataFolderInfoLabel" styleClass="settings-help" text="" wrapText="true"/>

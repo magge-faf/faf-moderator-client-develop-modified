@@ -3,6 +3,7 @@ package com.faforever.moderatorclient.update;
 import com.faforever.moderatorclient.Launcher;
 import com.faforever.moderatorclient.config.ApplicationPaths;
 import com.faforever.moderatorclient.config.ApplicationVersion;
+import com.faforever.moderatorclient.config.ConfigurationBackups;
 import com.faforever.moderatorclient.config.local.LocalPreferences;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -257,13 +258,14 @@ public class ApplicationUpdateService {
 
         Path backupDir = resolveConfiguredBackupDirectory();
         Files.createDirectories(backupDir);
+        ConfigurationBackups.deleteStaleStagingFiles(backupDir, java.time.Duration.ofMinutes(10));
 
         Path backupArchive = useRotatingSlot
                 ? createConfigurationBackupArchivePath(backupDir)
                 : createManualConfigurationBackupArchivePath(backupDir);
         Path stagingArchive = backupDir.resolve(backupArchive.getFileName() + ".tmp-" + UUID.randomUUID());
         try {
-            zipDirectory(configurationDirectory, stagingArchive);
+            ConfigurationBackups.zipConfiguration(configurationDirectory, stagingArchive);
             moveArchiveAtomically(stagingArchive, backupArchive);
         } catch (IOException e) {
             Files.deleteIfExists(stagingArchive);
@@ -527,12 +529,21 @@ public class ApplicationUpdateService {
             }
         }
 
-        Path oldestBackup = backupDir.resolve(configurationBackupSlotName(1));
-        for (int slot = 2; slot <= CONFIGURATION_BACKUP_SLOT_COUNT; slot++) {
+        // The oldest slot is replaced; a locked slot is kept
+        Path oldestBackup = null;
+        for (int slot = 1; slot <= CONFIGURATION_BACKUP_SLOT_COUNT; slot++) {
             Path candidate = backupDir.resolve(configurationBackupSlotName(slot));
-            if (Files.getLastModifiedTime(candidate).compareTo(Files.getLastModifiedTime(oldestBackup)) < 0) {
+            if (ConfigurationBackups.isLocked(candidate)) {
+                continue;
+            }
+            if (oldestBackup == null
+                    || Files.getLastModifiedTime(candidate).compareTo(Files.getLastModifiedTime(oldestBackup)) < 0) {
                 oldestBackup = candidate;
             }
+        }
+        if (oldestBackup == null) {
+            throw new IOException("All " + CONFIGURATION_BACKUP_SLOT_COUNT
+                    + " automatic backup slots are locked. Unlock one in Settings > Config Backups.");
         }
         return oldestBackup;
     }
@@ -548,10 +559,6 @@ public class ApplicationUpdateService {
 
     private String configurationBackupSlotName(int slot) {
         return "config-backup-%02d.zip".formatted(slot);
-    }
-
-    private void zipDirectory(Path sourceDirectory, Path zipPath) throws IOException {
-        zipDirectory(sourceDirectory, zipPath, Set.of());
     }
 
     private void zipDirectory(Path sourceDirectory, Path zipPath, Set<Path> excludedDirectories) throws IOException {
