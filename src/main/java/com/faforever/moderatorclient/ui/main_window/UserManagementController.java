@@ -2499,7 +2499,26 @@ public class UserManagementController implements Controller<SplitPane> {
             return;
         }
 
-        PlayerFX player = selectedPlayers.getFirst();
+        startGameAnalysis(selectedPlayers.getFirst(), true);
+    }
+
+    /**
+     * Opens the analysis for a player chosen outside User Management (for example a report's accounts), with the
+     * featured mod and day range set in Last Games. The User Management selection does not need to match.
+     */
+    public void openGameAnalysis(PlayerFX player) {
+        if (player == null || isGameAnalysisBusy()) {
+            return;
+        }
+        startGameAnalysis(player, false);
+    }
+
+    /** Whether an analysis cannot start now: one is loading, or the User Management view is not loaded yet. */
+    public boolean isGameAnalysisBusy() {
+        return openGameAnalysisButton == null || openGameAnalysisButton.isDisabled();
+    }
+
+    private void startGameAnalysis(PlayerFX player, boolean followSelection) {
         FeaturedModFX featuredMod = featuredModFilterChoiceBox.getValue();
         int days = parsePositiveLimit(ratingCheckDaysField.getText());
         if (days < 0) {
@@ -2507,7 +2526,7 @@ public class UserManagementController implements Controller<SplitPane> {
             return;
         }
 
-        loadGameAnalysis(player, featuredMod, days == Integer.MAX_VALUE ? null : days, null);
+        loadGameAnalysis(player, featuredMod, days == Integer.MAX_VALUE ? null : days, null, followSelection);
     }
 
     /**
@@ -2520,8 +2539,10 @@ public class UserManagementController implements Controller<SplitPane> {
     /**
      * Loads the history off the FX thread and opens the analysis. {@code replacing} is an analysis dialog that is
      * reloaded (for example with all games): it closes once the new one is open, and the user selection is not checked.
+     * With {@code followSelection}, a first load is dropped when the User Management selection or filter changed.
      */
-    private void loadGameAnalysis(PlayerFX player, FeaturedModFX featuredMod, Integer days, Dialog<?> replacing) {
+    private void loadGameAnalysis(PlayerFX player, FeaturedModFX featuredMod, Integer days, Dialog<?> replacing,
+                                  boolean followSelection) {
         List<PlayerFX> selectedPlayers = userSearchTableView.getSelectionModel().getSelectedItems();
         openGameAnalysisButton.setDisable(true);
         setGameAnalysisLoading("Loading game history for " + player.getLogin() + "...");
@@ -2542,7 +2563,7 @@ public class UserManagementController implements Controller<SplitPane> {
                 })
                 .whenComplete((history, error) -> Platform.runLater(() -> {
                     // A reload keeps its dialog's player; a first load only opens for the player still selected
-                    java.util.function.BooleanSupplier selectionChanged = () -> replacing == null
+                    java.util.function.BooleanSupplier selectionChanged = () -> replacing == null && followSelection
                             && (selectedPlayers.size() != 1 || selectedPlayers.getFirst() != player
                             || !Objects.equals(featuredModFilterChoiceBox.getValue(), featuredMod));
                     if (selectionChanged.getAsBoolean()) {
@@ -2558,7 +2579,7 @@ public class UserManagementController implements Controller<SplitPane> {
                         clearGameAnalysisLoading();
                         long total = history.total().orElse(0);
                         if (history.days() != null && total > 0) {
-                            offerFullHistory(player, featuredMod, history.days(), total);
+                            offerFullHistory(player, featuredMod, history.days(), total, followSelection);
                         } else {
                             showRatingCheckAlert(Alert.AlertType.WARNING, "No games found for the selected player and filter.");
                         }
@@ -2595,7 +2616,8 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     /** The day range has no games but older ones exist: offer the full history instead of a dead end. */
-    private void offerFullHistory(PlayerFX player, FeaturedModFX featuredMod, int days, long total) {
+    private void offerFullHistory(PlayerFX player, FeaturedModFX featuredMod, int days, long total,
+                                  boolean followSelection) {
         ButtonType loadAll = new ButtonType(String.format("Load all %,d games", total), ButtonBar.ButtonData.OK_DONE);
         Alert alert = new Alert(Alert.AlertType.INFORMATION, String.format(
                 "No games in the last %,d days. The player has %,d older games with this filter.", days, total),
@@ -2603,7 +2625,7 @@ public class UserManagementController implements Controller<SplitPane> {
         alert.setTitle("Game Analysis");
         applyDialogStylesheet(alert);
         if (alert.showAndWait().orElse(ButtonType.CANCEL) == loadAll) {
-            loadGameAnalysis(player, featuredMod, null, null);
+            loadGameAnalysis(player, featuredMod, null, null, followSelection);
         }
     }
 
@@ -3258,7 +3280,7 @@ public class UserManagementController implements Controller<SplitPane> {
             loadAll.setTooltip(new Tooltip("Reload the full history and reopen this analysis. "
                     + "The Days to analyze field is not changed."));
             loadAll.disableProperty().bind(openGameAnalysisButton.disableProperty());
-            loadAll.setOnAction(e -> loadGameAnalysis(player, featuredMod, null, dialog));
+            loadAll.setOnAction(e -> loadGameAnalysis(player, featuredMod, null, dialog, false));
             header.getChildren().add(loadAll);
         }
         VBox content = new VBox(8, header, tabPane);

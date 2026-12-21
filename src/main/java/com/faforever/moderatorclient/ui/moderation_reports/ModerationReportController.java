@@ -1350,6 +1350,16 @@ public class ModerationReportController implements Controller<Region> {
         reportedPlayerTableView.getColumns().addFirst(roleColumn);
         reportedPlayerTableView.getColumns().add(createReportAccountBanColumn());
         reportedPlayerTableView.getColumns().add(createReportAccountRecentBansColumn());
+        // Same analysis as in User Management, with its featured mod and day range, for the clicked account
+        javafx.scene.control.MenuItem openGameAnalysisMenuItem = new javafx.scene.control.MenuItem("Open Game Analysis");
+        openGameAnalysisMenuItem.setOnAction(event -> userManagementController.openGameAnalysis(
+                reportedPlayerTableView.getSelectionModel().getSelectedItem()));
+        ContextMenu reportedPlayerMenu = reportedPlayerTableView.getContextMenu();
+        reportedPlayerMenu.getItems().addFirst(openGameAnalysisMenuItem);
+        // Checked on open: the User Management view may load after this one
+        reportedPlayerMenu.addEventHandler(javafx.stage.WindowEvent.WINDOW_SHOWING, event ->
+                openGameAnalysisMenuItem.setDisable(reportedPlayerTableView.getSelectionModel().getSelectedItem() == null
+                        || userManagementController.isGameAnalysisBusy()));
         reportedPlayerTableView.getSelectionModel().selectedItemProperty().addListener(
                 (observable, oldValue, newValue) -> autoSearchReportedAccountInUserManagement(newValue));
         Platform.runLater(() -> {
