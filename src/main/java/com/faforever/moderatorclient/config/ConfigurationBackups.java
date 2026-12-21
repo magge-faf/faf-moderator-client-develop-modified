@@ -122,7 +122,20 @@ public final class ConfigurationBackups {
 
     /** A locked archive is read-only: rotation skips it and it cannot be deleted from the list. */
     public static boolean isLocked(Path archive) {
-        return Files.exists(archive) && !Files.isWritable(archive);
+        if (!Files.exists(archive)) {
+            return false;
+        }
+        // The file's own flag, not Files.isWritable: an administrator or root can write a read-only file
+        try {
+            if (Files.getFileStore(archive).supportsFileAttributeView(java.nio.file.attribute.PosixFileAttributeView.class)) {
+                return !Files.getPosixFilePermissions(archive)
+                        .contains(java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
+            }
+            return Files.readAttributes(archive, java.nio.file.attribute.DosFileAttributes.class).isReadOnly();
+        } catch (IOException | UnsupportedOperationException e) {
+            log.debug("Could not read the lock state of {}", archive, e);
+            return !Files.isWritable(archive);
+        }
     }
 
     public static void setLocked(Path archive, boolean locked) throws IOException {
