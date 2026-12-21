@@ -4573,8 +4573,18 @@ public class UserManagementController implements Controller<SplitPane> {
         scope.setValue(manualSelection.get().isEmpty() ? SCOPE_DROP : SCOPE_SELECTED);
         BooleanProperty loading = new SimpleBooleanProperty(false);
         // Games picked by hand (chart or any game list) are what the moderator wants checked next
+        // A selection made while a load runs keeps that load's scope and switches once it is done
+        BooleanProperty selectionPendingWhileLoading = new SimpleBooleanProperty(false);
         manualSelection.addListener((obs, o, n) -> {
-            if (!n.isEmpty() && !loading.get()) scope.setValue(SCOPE_SELECTED);
+            if (n.isEmpty()) return;
+            if (loading.get()) selectionPendingWhileLoading.set(true);
+            else scope.setValue(SCOPE_SELECTED);
+        });
+        loading.addListener((obs, wasLoading, isLoading) -> {
+            if (!isLoading && selectionPendingWhileLoading.get()) {
+                selectionPendingWhileLoading.set(false);
+                if (!manualSelection.get().isEmpty()) scope.setValue(SCOPE_SELECTED);
+            }
         });
         Button loadButton = new Button("Load Co-Players");
         loadButton.setMinWidth(Region.USE_PREF_SIZE);
