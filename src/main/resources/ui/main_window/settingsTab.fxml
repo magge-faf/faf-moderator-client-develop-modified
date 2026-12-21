@@ -157,6 +157,10 @@
                     <Label fx:id="updateBackupFolderDefaultLabel" styleClass="settings-help" text="" wrapText="true"/>
                     <Label fx:id="updateBackupFolderInfoLabel" styleClass="settings-status" text="Stored backups: 0.00 MB across 0 files." wrapText="true"/>
                     <Label fx:id="updateBackupFolderStatusLabel" styleClass="settings-status" text="" wrapText="true"/>
+                    <HBox spacing="10" alignment="CENTER_LEFT" styleClass="settings-action-row">
+                        <Button mnemonicParsing="false" onAction="#onShowConfigBackupHistory" text="Backup History..."/>
+                        <Label fx:id="configBackupSummaryLabel" styleClass="settings-status" text="" wrapText="true"/>
+                    </HBox>
                     <Separator/>
                     <Label styleClass="settings-section-title" text="Updater Data"/>
                     <Label fx:id="updaterDataFolderInfoLabel" styleClass="settings-help" text="" wrapText="true"/>
@@ -185,7 +189,11 @@
                                 </FXCollections>
                             </items>
                         </ComboBox>
+                        <Label styleClass="settings-field-label" text="Pair Compare URL" GridPane.columnIndex="0" GridPane.rowIndex="1"/>
+                        <TextField fx:id="pairCompareUrlTextField" prefWidth="420" GridPane.columnIndex="1" GridPane.rowIndex="1"/>
                     </GridPane>
+                    <Label styleClass="settings-help" wrapText="true"
+                           text="Right-click two selected accounts in User Management or in a report's Reported Accounts and choose Open Pair Compare. The two user ids are added as ?a=…&amp;b=…."/>
                 </VBox>
 
                 <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="5" GridPane.columnSpan="2">

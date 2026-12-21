@@ -171,6 +171,11 @@
         <Tab fx:id="reportMostReportedAccountsTab" text="Most Reported Accounts">
             <TableView fx:id="mostReportedAccountsTableView">
                 <columns>
+                    <TableColumn text="Reporters" prefWidth="260">
+                        <cellValueFactory>
+                            <PropertyValueFactory property="reporters"/>
+                        </cellValueFactory>
+                    </TableColumn>
                     <TableColumn text="Last reported" prefWidth="200">
                         <cellValueFactory>
                             <PropertyValueFactory property="lastReported"/>

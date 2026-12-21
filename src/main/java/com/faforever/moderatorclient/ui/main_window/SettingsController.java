@@ -3,11 +3,15 @@ package com.faforever.moderatorclient.ui.main_window;
 import com.faforever.moderatorclient.config.local.LocalPreferences;
 import com.faforever.moderatorclient.config.local.LocalPreferencesReaderWriter;
 import com.faforever.moderatorclient.config.ApplicationPaths;
+import com.faforever.moderatorclient.config.ConfigurationBackups;
+import javafx.scene.layout.HBox;
+import java.util.List;
 import com.faforever.moderatorclient.replay.ReplayPausePointService;
 import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.update.ApplicationUpdateService;
 import com.faforever.moderatorclient.ui.Controller;
 import com.faforever.moderatorclient.ui.MainController;
+import com.faforever.moderatorclient.ui.PairCompareLink;
 import com.faforever.moderatorclient.ui.ViewHelper;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
@@ -83,6 +87,8 @@ public class SettingsController implements Controller<Pane> {
     @FXML
     public Label updateBackupFolderInfoLabel;
     @FXML
+    public Label configBackupSummaryLabel;
+    @FXML
     public Label updateBackupFolderStatusLabel;
     @FXML
     public Label updateBackupFolderDefaultLabel;
@@ -106,6 +112,8 @@ public class SettingsController implements Controller<Pane> {
     public TextField replayPauseLeadInSecondsTextField;
     @FXML
     public TextField faModsFolderTextField;
+    @FXML
+    public TextField pairCompareUrlTextField;
     @FXML
     public Button installReplayPauseModButton;
     @FXML
@@ -533,9 +541,10 @@ public class SettingsController implements Controller<Pane> {
                 return;
             }
             Path backupArchive = applicationUpdateService.createManualConfigurationBackupArchive();
-            updateBackupFolderStatusLabel.setText("Backed up config folder to " + backupArchive);
+            setConfigBackupStatus("Backed up config folder to " + backupArchive);
+            refreshUpdateBackupFolderInfo();
         } catch (IOException e) {
-            updateBackupFolderStatusLabel.setText("Failed to back up config folder: " + e.getMessage());
+            setConfigBackupStatus("Failed to back up config folder: " + e.getMessage());
             log.error("Failed to back up configuration folder", e);
         }
     }
@@ -689,6 +698,16 @@ public class SettingsController implements Controller<Pane> {
             refreshReplayPauseModStatus();
         });
         refreshReplayPauseModStatus();
+
+        // Shows the default while nothing else is set; only a different URL is stored, so the default can change
+        String storedPairCompareUrl = tabSettings.getPairCompareUrlTextField();
+        pairCompareUrlTextField.setText(storedPairCompareUrl == null || storedPairCompareUrl.isBlank()
+                ? PairCompareLink.DEFAULT_BASE_URL : storedPairCompareUrl);
+        pairCompareUrlTextField.setPromptText(PairCompareLink.DEFAULT_BASE_URL);
+        pairCompareUrlTextField.textProperty().addListener((obs, oldVal, newVal) -> {
+            String trimmed = newVal == null ? "" : newVal.trim();
+            tabSettings.setPairCompareUrlTextField(trimmed.equals(PairCompareLink.DEFAULT_BASE_URL) ? "" : trimmed);
+        });
     }
 
     private void refreshReplayPauseModStatus() {
@@ -888,6 +907,13 @@ public class SettingsController implements Controller<Pane> {
         runInBackground(() -> {
             try {
                 ApplicationUpdateService.BackupFolderStats stats = applicationUpdateService.describeBackupFolder(backupFolder);
+                List<ConfigurationBackups.Entry> configBackups = ConfigurationBackups.list(backupFolder);
+                Optional<Path> pendingRestore = ConfigurationBackups.pendingRestore(ApplicationPaths.resolveWorkingDirectory());
+                Platform.runLater(() -> {
+                    if (isCurrentBackupFolderInfoRequest(generation, requestedText)) {
+                        showConfigBackups(backupFolder, configBackups, pendingRestore);
+                    }
+                });
                 String infoText = String.format(
                         Locale.ROOT,
                         "Stored backups: %.2f MB across %d files in %s",
@@ -918,6 +944,242 @@ public class SettingsController implements Controller<Pane> {
                 });
             }
         });
+    }
+
+    private static final java.time.format.DateTimeFormatter BACKUP_TIME_FORMAT =
+            java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
+
+    /** The history window; null until it is first opened. Kept, so reopening shows it where it was. */
+    private javafx.stage.Stage configBackupHistoryStage;
+    private VBox configBackupListBox;
+    private Label configBackupHistoryStatusLabel;
+    private Label configBackupHistoryFolderLabel;
+
+    public void onShowConfigBackupHistory() {
+        if (configBackupHistoryStage == null) {
+            configBackupListBox = new VBox(0);
+            ScrollPane scrollPane = new ScrollPane(configBackupListBox);
+            scrollPane.setFitToWidth(true);
+            VBox.setVgrow(scrollPane, javafx.scene.layout.Priority.ALWAYS);
+
+            Button backUpNow = new Button("Back Up Config");
+            backUpNow.setOnAction(event -> onBackupConfigurationFolderNow());
+            Button openFolder = new Button("Open Folder");
+            openFolder.setOnAction(event -> onOpenUpdateBackupFolder());
+            Button refresh = new Button("Refresh");
+            refresh.setOnAction(event -> refreshUpdateBackupFolderInfo());
+            HBox actions = new HBox(8, backUpNow, openFolder, refresh);
+            actions.getStyleClass().add("settings-action-row");
+
+            Label help = new Label("Automatic backups rotate through 10 slots; a locked backup is never replaced or deleted. "
+                    + "Restore is applied the next time Mordor starts and first backs up the current config as 'Before restore'. "
+                    + "Map-generator files and generated map previews are not backed up: Mordor downloads or renders them again.");
+            help.setWrapText(true);
+            help.getStyleClass().add("settings-help");
+            configBackupHistoryFolderLabel = new Label();
+            configBackupHistoryFolderLabel.getStyleClass().add("settings-status");
+            configBackupHistoryStatusLabel = new Label();
+            configBackupHistoryStatusLabel.setWrapText(true);
+            configBackupHistoryStatusLabel.getStyleClass().add("settings-status");
+
+            VBox content = new VBox(10, help, actions, configBackupHistoryFolderLabel, configBackupHistoryStatusLabel, scrollPane);
+            content.setPadding(new javafx.geometry.Insets(12));
+            Scene scene = new Scene(content, 820, 680);
+            scene.getStylesheets().add(Objects.requireNonNull(getClass().getResource(
+                    darkModeCheckBox.isSelected() ? "/style/main-dark.css" : "/style/main-light.css")).toExternalForm());
+            configBackupHistoryStage = new javafx.stage.Stage();
+            configBackupHistoryStage.setTitle("Config Backup History");
+            configBackupHistoryStage.initOwner(root.getScene().getWindow());
+            configBackupHistoryStage.setScene(scene);
+            if (lastConfigBackups != null) {
+                renderConfigBackupList();
+            }
+        }
+        configBackupHistoryStage.show();
+        configBackupHistoryStage.toFront();
+        refreshUpdateBackupFolderInfo();
+    }
+
+    /** Status of a backup action, in Settings and in the history window where the action was clicked. */
+    private void setConfigBackupStatus(String text) {
+        updateBackupFolderStatusLabel.setText(text);
+        if (configBackupHistoryStatusLabel != null) {
+            configBackupHistoryStatusLabel.setText(text);
+        }
+    }
+
+    private Path lastConfigBackupFolder;
+    private List<ConfigurationBackups.Entry> lastConfigBackups;
+    private Optional<Path> lastPendingRestore = Optional.empty();
+
+    private void showConfigBackups(Path backupFolder, List<ConfigurationBackups.Entry> backups, Optional<Path> pendingRestore) {
+        lastConfigBackupFolder = backupFolder;
+        lastConfigBackups = backups;
+        lastPendingRestore = pendingRestore;
+        long locked = backups.stream().filter(ConfigurationBackups.Entry::locked).count();
+        configBackupSummaryLabel.setText(backups.size() + " backups"
+                + (locked > 0 ? " · " + locked + " locked" : "")
+                + pendingRestore.map(archive -> " · restore of " + archive.getFileName() + " at next start").orElse(""));
+        if (configBackupListBox != null) {
+            renderConfigBackupList();
+        }
+    }
+
+    private void renderConfigBackupList() {
+        Path backupFolder = lastConfigBackupFolder;
+        List<ConfigurationBackups.Entry> backups = lastConfigBackups;
+        Optional<Path> pendingRestore = lastPendingRestore;
+        long totalBytes = backups.stream().mapToLong(ConfigurationBackups.Entry::sizeBytes).sum();
+        configBackupHistoryFolderLabel.setText(backups.size() + " backups · " + formatSize(totalBytes) + " in " + backupFolder);
+        configBackupListBox.getChildren().clear();
+        pendingRestore.ifPresent(archive -> {
+            Button cancel = new Button("Cancel restore");
+            cancel.setOnAction(event -> {
+                try {
+                    ConfigurationBackups.cancelPendingRestore(ApplicationPaths.resolveWorkingDirectory());
+                    setConfigBackupStatus("Cancelled the restore of " + archive.getFileName());
+                } catch (IOException e) {
+                    setConfigBackupStatus("Could not cancel the restore: " + e.getMessage());
+                }
+                refreshUpdateBackupFolderInfo();
+            });
+            Label text = new Label("Restore of " + archive.getFileName() + " runs the next time Mordor starts.");
+            text.getStyleClass().add("settings-status");
+            HBox row = new HBox(10, text, cancel);
+            row.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+            row.getStyleClass().add("config-backup-row");
+            configBackupListBox.getChildren().add(row);
+        });
+        if (backups.isEmpty()) {
+            Label empty = new Label("No config backups in " + backupFolder);
+            empty.getStyleClass().add("settings-help");
+            configBackupListBox.getChildren().add(empty);
+            return;
+        }
+        for (int index = 0; index < backups.size(); index++) {
+            configBackupListBox.getChildren().add(createConfigBackupRow(index + 1, backupFolder, backups.get(index)));
+        }
+    }
+
+    private VBox createConfigBackupRow(int number, Path backupFolder, ConfigurationBackups.Entry backup) {
+        Label title = new Label(number + "   " + describeBackupKind(backup));
+        title.getStyleClass().add("config-backup-title");
+        HBox header = new HBox(8, title);
+        header.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+        if (backup.locked()) {
+            Label locked = new Label("Locked");
+            locked.getStyleClass().addAll("config-backup-tag", "config-backup-tag-locked");
+            header.getChildren().add(locked);
+        }
+
+        String files = backup.fileCount() < 0 ? "unreadable" : backup.fileCount() + " files";
+        Label details = new Label(BACKUP_TIME_FORMAT.format(backup.savedAt().atZone(java.time.ZoneId.systemDefault()))
+                + " · " + formatSize(backup.sizeBytes()) + " · " + files + " · " + backup.archive().getFileName());
+        details.getStyleClass().add("settings-help");
+
+        Button restore = new Button("Restore");
+        restore.setDisable(backup.fileCount() <= 0);
+        restore.setOnAction(event -> onRestoreConfigBackup(backupFolder, backup));
+        Button delete = new Button("Delete");
+        delete.setDisable(backup.locked());
+        delete.setOnAction(event -> onDeleteConfigBackup(backup));
+        Button lock = new Button(backup.locked() ? "Unlock" : "Lock");
+        lock.setOnAction(event -> {
+            try {
+                ConfigurationBackups.setLocked(backup.archive(), !backup.locked());
+                // the row is rebuilt by the refresh; until then a just-locked backup must not be deletable
+                delete.setDisable(!backup.locked());
+                lock.setDisable(true);
+            } catch (IOException e) {
+                setConfigBackupStatus(e.getMessage());
+            }
+            refreshUpdateBackupFolderInfo();
+        });
+        HBox actions = new HBox(8, restore, lock, delete);
+        actions.getStyleClass().add("settings-action-row");
+
+        VBox row = new VBox(4, header, details, actions);
+        row.getStyleClass().add("config-backup-row");
+        return row;
+    }
+
+    private static String describeBackupKind(ConfigurationBackups.Entry backup) {
+        return switch (backup.kind()) {
+            case AUTO -> "Automatic · slot " + backup.slot();
+            case MANUAL -> "Manual";
+            case BEFORE_RESTORE -> "Before restore";
+        };
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes < 1024 * 1024) {
+            return String.format(Locale.ROOT, "%.0f KB", Math.max(1, bytes / 1024d));
+        }
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024d * 1024d));
+    }
+
+    private void onRestoreConfigBackup(Path backupFolder, ConfigurationBackups.Entry backup) {
+        ButtonType restoreAndClose = new ButtonType("Restore and close Mordor", ButtonBar.ButtonData.OK_DONE);
+        ButtonType restoreLater = new ButtonType("Restore at next start", ButtonBar.ButtonData.OTHER);
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION, "", restoreAndClose, restoreLater, ButtonType.CANCEL);
+        alert.setTitle("Restore config backup");
+        alert.setHeaderText("Restore " + describeBackupKind(backup) + " from "
+                + BACKUP_TIME_FORMAT.format(backup.savedAt().atZone(java.time.ZoneId.systemDefault())) + "?");
+        alert.setContentText("Mordor writes its settings when it closes, so the restore is applied the next time it starts, "
+                + "before the config is loaded. The current config is backed up first as 'Before restore'.\n\n"
+                + "Settings, notes, templates and smurf data from the backup replace the current ones. "
+                + "Files the backup does not contain are kept.");
+        Optional<ButtonType> choice = alert.showAndWait();
+        if (choice.isEmpty() || choice.get() == ButtonType.CANCEL) {
+            return;
+        }
+        try {
+            ConfigurationBackups.scheduleRestore(ApplicationPaths.resolveWorkingDirectory(), backup.archive(), backupFolder);
+        } catch (IOException e) {
+            setConfigBackupStatus("Could not schedule the restore: " + e.getMessage());
+            log.error("Failed to schedule config restore of {}", backup.archive(), e);
+            return;
+        }
+        setConfigBackupStatus("Restore of " + backup.archive().getFileName() + " runs the next time Mordor starts.");
+        refreshUpdateBackupFolderInfo();
+        if (choice.get() == restoreAndClose) {
+            // the same path as the window's close button, so every tab still saves before exit
+            if (configBackupHistoryStage != null) {
+                configBackupHistoryStage.close();
+            }
+            javafx.stage.Window window = root.getScene().getWindow();
+            window.fireEvent(new javafx.stage.WindowEvent(window, javafx.stage.WindowEvent.WINDOW_CLOSE_REQUEST));
+        }
+    }
+
+    private void onDeleteConfigBackup(ConfigurationBackups.Entry backup) {
+        if (ConfigurationBackups.isLocked(backup.archive())) {
+            setConfigBackupStatus(backup.archive().getFileName() + " is locked; unlock it to delete it.");
+            refreshUpdateBackupFolderInfo();
+            return;
+        }
+        boolean recycleBin = java.awt.Desktop.isDesktopSupported()
+                && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.MOVE_TO_TRASH);
+        boolean confirmed = ViewHelper.confirmDialog("Delete config backup",
+                (recycleBin ? "Move " : "Permanently delete ") + backup.archive().getFileName()
+                        + " (" + formatSize(backup.sizeBytes()) + ")" + (recycleBin ? " to the Recycle Bin?" : "? This cannot be undone."));
+        if (!confirmed) {
+            return;
+        }
+        try {
+            if (recycleBin) {
+                if (!java.awt.Desktop.getDesktop().moveToTrash(backup.archive().toFile())) {
+                    throw new IOException("The Recycle Bin refused " + backup.archive().getFileName());
+                }
+            } else {
+                Files.delete(backup.archive());
+            }
+            setConfigBackupStatus("Deleted " + backup.archive().getFileName());
+        } catch (IOException | RuntimeException e) {
+            setConfigBackupStatus("Could not delete " + backup.archive().getFileName() + ": " + e.getMessage());
+            log.error("Failed to delete config backup {}", backup.archive(), e);
+        }
+        refreshUpdateBackupFolderInfo();
     }
 
     private void scheduleUpdateBackupFolderInfoRefresh() {

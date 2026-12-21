@@ -324,8 +324,9 @@ public class ChangelogController implements Controller<VBox> {
                     .badge.installed { color: %1$s; background: %4$s; }
 
                     /* overflow-y: scroll, not auto: JavaFX WebKit lays the rows out before an auto scrollbar
-                       appears and does not reflow them, so the counts would end up under the scrollbar. */
-                    .nav { width: 260px; flex: none; overflow-x: hidden; overflow-y: scroll; padding: 2px 6px 12px 4px; outline: none; }
+                       appears and does not reflow them, so the counts would end up under the scrollbar.
+                       300px fits a tag such as v2026-12-04.10 with both the Latest and Installed badges. */
+                    .nav { width: 300px; flex: none; overflow-x: hidden; overflow-y: scroll; padding: 2px 6px 12px 4px; outline: none; }
                     ::-webkit-scrollbar { width: 10px; height: 10px; }
                     ::-webkit-scrollbar-track { background: transparent; }
                     ::-webkit-scrollbar-thumb { background: %7$s; border-radius: 5px; border: 2px solid %2$s; }

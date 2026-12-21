@@ -375,6 +375,16 @@ public class UserService {
         return participants;
     }
 
+    /** Every player of one game, with their bans, so a moderator can act on players nobody reported. */
+    public List<GamePlayerStats> getGamePlayersWithBans(@NotNull String gameId) {
+        ElideNavigatorOnCollection<GamePlayerStats> route = ElideNavigator.of(GamePlayerStats.class)
+                .collection()
+                .addInclude("player")
+                .addInclude("player.bans")
+                .setFilter(ElideNavigator.qBuilder().string("game.id").eq(gameId));
+        return fafApi.getAll(GamePlayerStats.class, route);
+    }
+
     /** Number of games the player has played with the filter, or empty when the API does not report it. */
     public java.util.OptionalLong countPlayedGames(@NotNull String userId, FeaturedModFX featuredMod,
                                                    java.time.Instant since) {

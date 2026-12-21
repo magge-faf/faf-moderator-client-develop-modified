@@ -1,5 +1,7 @@
 package com.faforever.moderatorclient.ui.moderation_reports;
 
+import com.faforever.moderatorclient.ui.domain.ModerationReportFX;
+import com.faforever.moderatorclient.ui.domain.PlayerFX;
 import org.junit.jupiter.api.Test;
 
 import java.time.OffsetDateTime;
@@ -38,6 +40,34 @@ class ModerationReportControllerChatLogTest {
     void allForAiPutsChatThenEventsThenPromptLast() {
         assertEquals("CHAT\n\nMODERATOR EVENTS\n\nEVENTS\n\nPROMPT\n",
                 ModerationReportController.buildAllForAiText("CHAT\n\n", "EVENTS\n", "\nPROMPT"));
+    }
+
+    @Test
+    void reportSummaryLineNamesReporterOffenderTimeAndDescription() {
+        PlayerFX reporter = new PlayerFX();
+        reporter.setId("62855");
+        reporter.setLogin("Rogerstalker");
+        PlayerFX offender = new PlayerFX();
+        offender.setId("453015");
+        offender.setLogin("boss1100");
+        ModerationReportFX report = new ModerationReportFX();
+        report.setId("58927");
+        report.setReporter(reporter);
+        report.getReportedUsers().add(offender);
+        report.setGameIncidentTimecode(" 00:00 ");
+        report.setReportDescription("import toxicity in faf\nfree trashtalking");
+
+        assertEquals("Report 58927: Rogerstalker [id 62855] -> boss1100 [id 453015] at 00:00: "
+                        + "import toxicity in faf / free trashtalking",
+                ModerationReportController.reportSummaryLine(report));
+    }
+
+    @Test
+    void reportSummaryLineSkipsMissingParts() {
+        ModerationReportFX report = new ModerationReportFX();
+        report.setId("1");
+
+        assertEquals("Report 1: ? -> ?", ModerationReportController.reportSummaryLine(report));
     }
 
     @Test

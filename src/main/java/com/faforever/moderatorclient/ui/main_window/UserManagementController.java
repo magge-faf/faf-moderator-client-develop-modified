@@ -321,6 +321,13 @@ public class UserManagementController implements Controller<SplitPane> {
         configureFeaturedModFilter();
         userSearchTableView.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
         userSearchTableView.getSelectionModel().getSelectedItems().addListener((ListChangeListener<PlayerFX>) change -> onSelectedUser());
+        // Shift+Enter adds to the results; the filter stops the field's own Enter action from replacing them
+        userSearchTextField.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
+            if (event.getCode() == javafx.scene.input.KeyCode.ENTER && event.isShiftDown()) {
+                event.consume();
+                onUserSearchAppend();
+            }
+        });
         initializeSearchProperties();
         bindUIElementsToPreferences();
         bindForumAccountsReferenceButtonVisibility();
@@ -577,6 +584,11 @@ public class UserManagementController implements Controller<SplitPane> {
                 openGameAnalysisButton.disableProperty()));
         openGameAnalysisMenuItem.setOnAction(event -> onOpenGameAnalysis());
         userSearchTableView.getContextMenu().getItems().addFirst(openGameAnalysisMenuItem);
+        MenuItem openPairCompareMenuItem = new MenuItem("Open Pair Compare");
+        openPairCompareMenuItem.disableProperty().bind(
+                Bindings.size(userSearchTableView.getSelectionModel().getSelectedItems()).isNotEqualTo(2));
+        openPairCompareMenuItem.setOnAction(event -> openPairCompare(userSearchTableView.getSelectionModel().getSelectedItems()));
+        userSearchTableView.getContextMenu().getItems().add(1, openPairCompareMenuItem);
         ViewHelper.buildNotesTableView(userNoteTableView, userNotes, false);
         ViewHelper.buildNameHistoryTableView(userNameHistoryTableView, nameRecords);
         ViewHelper.buildBanTableView(userBansTableView, bans, false, localPreferences, userService, uiService);
@@ -846,13 +858,53 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     public void onUserSearch() {
-        clearUserSearchResults();
+        runUserSearch(false);
+    }
+
+    /** Adds the results to the table instead of replacing it, e.g. to select two accounts found separately. */
+    public void onUserSearchAppend() {
+        runUserSearch(true);
+    }
+
+    private void runUserSearch(boolean appendToResults) {
+        if (!appendToResults) {
+            clearUserSearchResults();
+        }
 
         String searchParameter = searchUserPropertyMapping.get(searchUserProperties.getValue());
         String searchPattern = userSearchTextField.getText();
 
         previousUserSearchTerm = currentUserSearchTerm;
         currentUserSearchTerm = userSearchTextField.getText();
+
+        List<String> userIds = parseUserIdList(searchPattern);
+        boolean idSearch = Objects.equals(searchParameter, "allInOne") || Objects.equals(searchParameter, "id");
+        if (idSearch && userIds.size() == 1) {
+            // "521469, 521469" is one account; the exact id filter needs the bare id
+            searchPattern = userIds.getFirst();
+        }
+        if (userIds.size() > 1 && idSearch) {
+            Task<List<PlayerFX>> idListTask = new Task<>() {
+                @Override
+                protected List<PlayerFX> call() {
+                    List<PlayerFX> found = new ArrayList<>();
+                    for (String userId : userIds) {
+                        found.addAll(userService.findUsersByAttribute("id", userId));
+                    }
+                    return found;
+                }
+            };
+            idListTask.setOnSucceeded(event -> {
+                addUserSearchResults(idListTask.getValue());
+                if (!appendToResults) {
+                    searchHighlightTerm.set(null);
+                }
+                addToSearchHistory(userSearchTextField.getText());
+            });
+            idListTask.setOnFailed(event -> log.error("User search failed", idListTask.getException()));
+            new Thread(idListTask).start();
+            return;
+        }
 
         if (Objects.equals(searchParameter, "allInOne")) {
             searchParameter = determineSearchParameter(searchPattern);
@@ -888,20 +940,44 @@ public class UserManagementController implements Controller<SplitPane> {
         };
 
         searchTask.setOnSucceeded(event -> {
-            users.addAll(searchTask.getValue());
+            addUserSearchResults(searchTask.getValue());
             searchHighlightTerm.set(finalSearchPattern);
-
-            String userSearchText = userSearchTextField.getText();
-            String currentHistory = searchHistoryTextArea.getText();
-
-            if (!currentHistory.startsWith(userSearchText + "\n")) {
-                searchHistoryTextArea.setText(userSearchText + "\n" + currentHistory);
-            }
+            addToSearchHistory(userSearchTextField.getText());
         });
 
         searchTask.setOnFailed(event -> log.error("User search failed", searchTask.getException()));
 
         new Thread(searchTask).start();
+    }
+
+    /** Opens the pair compare page for exactly two accounts, in the order they were selected. */
+    public void openPairCompare(List<PlayerFX> selected) {
+        if (selected == null || selected.size() != 2) {
+            return;
+        }
+        platformService.showDocument(PairCompareLink.build(localPreferences.getTabSettings().getPairCompareUrlTextField(),
+                selected.get(0).getId(), selected.get(1).getId()));
+    }
+
+    /** Adds accounts not yet in the table; an appended search must not list an account twice. */
+    private void addUserSearchResults(List<PlayerFX> found) {
+        Set<String> listedIds = users.stream().map(PlayerFX::getId).collect(Collectors.toSet());
+        users.addAll(found.stream().filter(player -> listedIds.add(player.getId())).toList());
+    }
+
+    private void addToSearchHistory(String userSearchText) {
+        String currentHistory = searchHistoryTextArea.getText();
+        if (!currentHistory.startsWith(userSearchText + "\n")) {
+            searchHistoryTextArea.setText(userSearchText + "\n" + currentHistory);
+        }
+    }
+
+    /** "521469, 494607" or "521469 494607" → both ids; anything that is not only ids → empty. */
+    public static List<String> parseUserIdList(String searchPattern) {
+        if (searchPattern == null || !searchPattern.trim().matches("\\d+([\\s,;]+\\d+)*")) {
+            return List.of();
+        }
+        return Arrays.stream(searchPattern.trim().split("[\\s,;]+")).distinct().toList();
     }
 
     public void searchUserByLogin(String login) {
@@ -2499,7 +2575,26 @@ public class UserManagementController implements Controller<SplitPane> {
             return;
         }
 
-        PlayerFX player = selectedPlayers.getFirst();
+        startGameAnalysis(selectedPlayers.getFirst(), true);
+    }
+
+    /**
+     * Opens the analysis for a player chosen outside User Management (for example a report's accounts), with the
+     * featured mod and day range set in Last Games. The User Management selection does not need to match.
+     */
+    public void openGameAnalysis(PlayerFX player) {
+        if (player == null || isGameAnalysisBusy()) {
+            return;
+        }
+        startGameAnalysis(player, false);
+    }
+
+    /** Whether an analysis cannot start now: one is loading, or the User Management view is not loaded yet. */
+    public boolean isGameAnalysisBusy() {
+        return openGameAnalysisButton == null || openGameAnalysisButton.isDisabled();
+    }
+
+    private void startGameAnalysis(PlayerFX player, boolean followSelection) {
         FeaturedModFX featuredMod = featuredModFilterChoiceBox.getValue();
         int days = parsePositiveLimit(ratingCheckDaysField.getText());
         if (days < 0) {
@@ -2507,7 +2602,7 @@ public class UserManagementController implements Controller<SplitPane> {
             return;
         }
 
-        loadGameAnalysis(player, featuredMod, days == Integer.MAX_VALUE ? null : days, null);
+        loadGameAnalysis(player, featuredMod, days == Integer.MAX_VALUE ? null : days, null, followSelection);
     }
 
     /**
@@ -2520,8 +2615,10 @@ public class UserManagementController implements Controller<SplitPane> {
     /**
      * Loads the history off the FX thread and opens the analysis. {@code replacing} is an analysis dialog that is
      * reloaded (for example with all games): it closes once the new one is open, and the user selection is not checked.
+     * With {@code followSelection}, a first load is dropped when the User Management selection or filter changed.
      */
-    private void loadGameAnalysis(PlayerFX player, FeaturedModFX featuredMod, Integer days, Dialog<?> replacing) {
+    private void loadGameAnalysis(PlayerFX player, FeaturedModFX featuredMod, Integer days, Dialog<?> replacing,
+                                  boolean followSelection) {
         List<PlayerFX> selectedPlayers = userSearchTableView.getSelectionModel().getSelectedItems();
         openGameAnalysisButton.setDisable(true);
         setGameAnalysisLoading("Loading game history for " + player.getLogin() + "...");
@@ -2542,7 +2639,7 @@ public class UserManagementController implements Controller<SplitPane> {
                 })
                 .whenComplete((history, error) -> Platform.runLater(() -> {
                     // A reload keeps its dialog's player; a first load only opens for the player still selected
-                    java.util.function.BooleanSupplier selectionChanged = () -> replacing == null
+                    java.util.function.BooleanSupplier selectionChanged = () -> replacing == null && followSelection
                             && (selectedPlayers.size() != 1 || selectedPlayers.getFirst() != player
                             || !Objects.equals(featuredModFilterChoiceBox.getValue(), featuredMod));
                     if (selectionChanged.getAsBoolean()) {
@@ -2558,7 +2655,7 @@ public class UserManagementController implements Controller<SplitPane> {
                         clearGameAnalysisLoading();
                         long total = history.total().orElse(0);
                         if (history.days() != null && total > 0) {
-                            offerFullHistory(player, featuredMod, history.days(), total);
+                            offerFullHistory(player, featuredMod, history.days(), total, followSelection);
                         } else {
                             showRatingCheckAlert(Alert.AlertType.WARNING, "No games found for the selected player and filter.");
                         }
@@ -2595,7 +2692,8 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     /** The day range has no games but older ones exist: offer the full history instead of a dead end. */
-    private void offerFullHistory(PlayerFX player, FeaturedModFX featuredMod, int days, long total) {
+    private void offerFullHistory(PlayerFX player, FeaturedModFX featuredMod, int days, long total,
+                                  boolean followSelection) {
         ButtonType loadAll = new ButtonType(String.format("Load all %,d games", total), ButtonBar.ButtonData.OK_DONE);
         Alert alert = new Alert(Alert.AlertType.INFORMATION, String.format(
                 "No games in the last %,d days. The player has %,d older games with this filter.", days, total),
@@ -2603,7 +2701,7 @@ public class UserManagementController implements Controller<SplitPane> {
         alert.setTitle("Game Analysis");
         applyDialogStylesheet(alert);
         if (alert.showAndWait().orElse(ButtonType.CANCEL) == loadAll) {
-            loadGameAnalysis(player, featuredMod, null, null);
+            loadGameAnalysis(player, featuredMod, null, null, followSelection);
         }
     }
 
@@ -3258,7 +3356,7 @@ public class UserManagementController implements Controller<SplitPane> {
             loadAll.setTooltip(new Tooltip("Reload the full history and reopen this analysis. "
                     + "The Days to analyze field is not changed."));
             loadAll.disableProperty().bind(openGameAnalysisButton.disableProperty());
-            loadAll.setOnAction(e -> loadGameAnalysis(player, featuredMod, null, dialog));
+            loadAll.setOnAction(e -> loadGameAnalysis(player, featuredMod, null, dialog, false));
             header.getChildren().add(loadAll);
         }
         VBox content = new VBox(8, header, tabPane);
@@ -4471,7 +4569,23 @@ public class UserManagementController implements Controller<SplitPane> {
                                           Map<String, ObjectProperty<List<GamePlayerStatsFX>>> scopes,
                                           ParticipantCache participantCache) {
         ComboBox<String> scope = new ComboBox<>(FXCollections.observableArrayList(scopes.keySet()));
-        scope.setValue(SCOPE_DROP);
+        ObjectProperty<List<GamePlayerStatsFX>> manualSelection = scopes.get(SCOPE_SELECTED);
+        scope.setValue(manualSelection.get().isEmpty() ? SCOPE_DROP : SCOPE_SELECTED);
+        BooleanProperty loading = new SimpleBooleanProperty(false);
+        // Games picked by hand (chart or any game list) are what the moderator wants checked next
+        // A selection made while a load runs keeps that load's scope and switches once it is done
+        BooleanProperty selectionPendingWhileLoading = new SimpleBooleanProperty(false);
+        manualSelection.addListener((obs, o, n) -> {
+            if (n.isEmpty()) return;
+            if (loading.get()) selectionPendingWhileLoading.set(true);
+            else scope.setValue(SCOPE_SELECTED);
+        });
+        loading.addListener((obs, wasLoading, isLoading) -> {
+            if (!isLoading && selectionPendingWhileLoading.get()) {
+                selectionPendingWhileLoading.set(false);
+                if (!manualSelection.get().isEmpty()) scope.setValue(SCOPE_SELECTED);
+            }
+        });
         Button loadButton = new Button("Load Co-Players");
         loadButton.setMinWidth(Region.USE_PREF_SIZE);
         Label scopeInfo = new Label();
@@ -4493,7 +4607,6 @@ public class UserManagementController implements Controller<SplitPane> {
         scope.valueProperty().addListener((obs, o, n) -> refreshScopeInfo.run());
         scopes.values().forEach(p -> p.addListener((obs, o, n) -> refreshScopeInfo.run()));
         refreshScopeInfo.run();
-        BooleanProperty loading = new SimpleBooleanProperty(false);
         loadButton.disableProperty().bind(Bindings.createBooleanBinding(
                 () -> loading.get() || scopes.get(scope.getValue()).get().isEmpty(),
                 loading, scope.valueProperty(), scopes.get(SCOPE_SELECTED), scopes.get(SCOPE_DROP),
