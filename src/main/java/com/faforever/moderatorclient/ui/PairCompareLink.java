@@ -10,14 +10,23 @@ public final class PairCompareLink {
     private PairCompareLink() {
     }
 
-    /** {@code base?a=<idA>&b=<idB>}; a blank base falls back to the default, a query already on it is replaced. */
+    /**
+     * {@code base?a=<idA>&b=<idB>}; a blank base falls back to the default, a query already on it is replaced,
+     * and a #fragment stays after the new query.
+     */
     public static String build(String baseUrl, String idA, String idB) {
         String base = baseUrl == null || baseUrl.isBlank() ? DEFAULT_BASE_URL : baseUrl.trim();
+        String fragment = "";
+        int fragmentStart = base.indexOf('#');
+        if (fragmentStart >= 0) {
+            fragment = base.substring(fragmentStart);
+            base = base.substring(0, fragmentStart);
+        }
         int queryStart = base.indexOf('?');
         if (queryStart >= 0) {
             base = base.substring(0, queryStart);
         }
         return base + "?a=" + URLEncoder.encode(idA, StandardCharsets.UTF_8)
-                + "&b=" + URLEncoder.encode(idB, StandardCharsets.UTF_8);
+                + "&b=" + URLEncoder.encode(idB, StandardCharsets.UTF_8) + fragment;
     }
 }

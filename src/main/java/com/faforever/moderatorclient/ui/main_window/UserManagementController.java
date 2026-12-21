@@ -878,7 +878,12 @@ public class UserManagementController implements Controller<SplitPane> {
         currentUserSearchTerm = userSearchTextField.getText();
 
         List<String> userIds = parseUserIdList(searchPattern);
-        if (userIds.size() > 1 && (Objects.equals(searchParameter, "allInOne") || Objects.equals(searchParameter, "id"))) {
+        boolean idSearch = Objects.equals(searchParameter, "allInOne") || Objects.equals(searchParameter, "id");
+        if (idSearch && userIds.size() == 1) {
+            // "521469, 521469" is one account; the exact id filter needs the bare id
+            searchPattern = userIds.getFirst();
+        }
+        if (userIds.size() > 1 && idSearch) {
             Task<List<PlayerFX>> idListTask = new Task<>() {
                 @Override
                 protected List<PlayerFX> call() {

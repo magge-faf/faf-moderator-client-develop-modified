@@ -15,6 +15,8 @@ class PairCompareLinkTest {
                 PairCompareLink.build("", "521469", "494607"));
         assertEquals("https://example.test/pair?a=1&b=2",
                 PairCompareLink.build(" https://example.test/pair?a=9&b=8 ", "1", "2"));
+        assertEquals("https://example.test/pair?a=1&b=2#compare",
+                PairCompareLink.build("https://example.test/pair?x=1#compare", "1", "2"));
     }
 
     @Test
