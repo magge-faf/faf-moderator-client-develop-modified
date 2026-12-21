@@ -4471,7 +4471,13 @@ public class UserManagementController implements Controller<SplitPane> {
                                           Map<String, ObjectProperty<List<GamePlayerStatsFX>>> scopes,
                                           ParticipantCache participantCache) {
         ComboBox<String> scope = new ComboBox<>(FXCollections.observableArrayList(scopes.keySet()));
-        scope.setValue(SCOPE_DROP);
+        ObjectProperty<List<GamePlayerStatsFX>> manualSelection = scopes.get(SCOPE_SELECTED);
+        scope.setValue(manualSelection.get().isEmpty() ? SCOPE_DROP : SCOPE_SELECTED);
+        BooleanProperty loading = new SimpleBooleanProperty(false);
+        // Games picked by hand (chart or any game list) are what the moderator wants checked next
+        manualSelection.addListener((obs, o, n) -> {
+            if (!n.isEmpty() && !loading.get()) scope.setValue(SCOPE_SELECTED);
+        });
         Button loadButton = new Button("Load Co-Players");
         loadButton.setMinWidth(Region.USE_PREF_SIZE);
         Label scopeInfo = new Label();
@@ -4493,7 +4499,6 @@ public class UserManagementController implements Controller<SplitPane> {
         scope.valueProperty().addListener((obs, o, n) -> refreshScopeInfo.run());
         scopes.values().forEach(p -> p.addListener((obs, o, n) -> refreshScopeInfo.run()));
         refreshScopeInfo.run();
-        BooleanProperty loading = new SimpleBooleanProperty(false);
         loadButton.disableProperty().bind(Bindings.createBooleanBinding(
                 () -> loading.get() || scopes.get(scope.getValue()).get().isEmpty(),
                 loading, scope.valueProperty(), scopes.get(SCOPE_SELECTED), scopes.get(SCOPE_DROP),
