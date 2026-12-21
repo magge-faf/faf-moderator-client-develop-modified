@@ -74,7 +74,7 @@ public class FafModeratorClientApplication extends Application {
         try {
             ConfigurationBackups.applyPendingRestore(ApplicationPaths.resolveWorkingDirectory());
         } catch (IOException | RuntimeException e) {
-            log.error("Could not restore the scheduled config backup; the current config is kept", e);
+            log.error("Could not restore the scheduled config backup", e);
         }
         SpringApplication app = new SpringApplication(FafModeratorClientApplication.class);
         app.setHeadless(false);

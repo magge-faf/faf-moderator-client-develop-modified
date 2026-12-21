@@ -1080,18 +1080,21 @@ public class SettingsController implements Controller<Pane> {
         Button restore = new Button("Restore");
         restore.setDisable(backup.fileCount() <= 0);
         restore.setOnAction(event -> onRestoreConfigBackup(backupFolder, backup));
+        Button delete = new Button("Delete");
+        delete.setDisable(backup.locked());
+        delete.setOnAction(event -> onDeleteConfigBackup(backup));
         Button lock = new Button(backup.locked() ? "Unlock" : "Lock");
         lock.setOnAction(event -> {
             try {
                 ConfigurationBackups.setLocked(backup.archive(), !backup.locked());
+                // the row is rebuilt by the refresh; until then a just-locked backup must not be deletable
+                delete.setDisable(!backup.locked());
+                lock.setDisable(true);
             } catch (IOException e) {
                 setConfigBackupStatus(e.getMessage());
             }
             refreshUpdateBackupFolderInfo();
         });
-        Button delete = new Button("Delete");
-        delete.setDisable(backup.locked());
-        delete.setOnAction(event -> onDeleteConfigBackup(backup));
         HBox actions = new HBox(8, restore, lock, delete);
         actions.getStyleClass().add("settings-action-row");
 
@@ -1150,6 +1153,11 @@ public class SettingsController implements Controller<Pane> {
     }
 
     private void onDeleteConfigBackup(ConfigurationBackups.Entry backup) {
+        if (ConfigurationBackups.isLocked(backup.archive())) {
+            setConfigBackupStatus(backup.archive().getFileName() + " is locked; unlock it to delete it.");
+            refreshUpdateBackupFolderInfo();
+            return;
+        }
         boolean recycleBin = java.awt.Desktop.isDesktopSupported()
                 && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.MOVE_TO_TRASH);
         boolean confirmed = ViewHelper.confirmDialog("Delete config backup",

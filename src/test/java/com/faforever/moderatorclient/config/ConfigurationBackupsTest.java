@@ -14,6 +14,7 @@ import java.util.zip.ZipFile;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConfigurationBackupsTest {
@@ -97,6 +98,27 @@ class ConfigurationBackupsTest {
         assertTrue(entryNames(safetyBackup).contains("notes-added-later.txt"));
         assertTrue(ConfigurationBackups.pendingRestore(workingDirectory).isEmpty());
         assertTrue(ConfigurationBackups.applyPendingRestore(workingDirectory).isEmpty());
+    }
+
+    @Test
+    void failedRestoreKeepsTheCurrentConfig() throws IOException {
+        Path config = config();
+        Path backups = Files.createDirectories(workingDirectory.resolve("backup"));
+        Path archive = backups.resolve("config-backup-01.zip");
+        ConfigurationBackups.zipConfiguration(config, archive);
+        Files.writeString(config.resolve("client-prefs.json"), "{\"v\":2}");
+        // a folder where the backup has a file: the restore cannot replace it
+        Files.delete(config.resolve("smurf_management.json"));
+        Files.createDirectories(config.resolve("smurf_management.json"));
+
+        ConfigurationBackups.scheduleRestore(workingDirectory, archive, backups);
+        assertThrows(IOException.class, () -> ConfigurationBackups.applyPendingRestore(workingDirectory));
+
+        assertEquals("{\"v\":2}", Files.readString(config.resolve("client-prefs.json")));
+        assertTrue(Files.isDirectory(config.resolve("smurf_management.json")));
+        try (var leftovers = Files.list(workingDirectory)) {
+            assertTrue(leftovers.noneMatch(path -> path.getFileName().toString().startsWith("config-restore-")));
+        }
     }
 
     @Test

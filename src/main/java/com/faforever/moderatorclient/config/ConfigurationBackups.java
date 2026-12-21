@@ -63,6 +63,9 @@ public final class ConfigurationBackups {
                     .filter(path -> !path.toAbsolutePath().normalize().equals(normalizedZip))
                     .filter(path -> !isExcluded(configurationDirectory.relativize(path)))
                     .toList();
+        } catch (java.io.UncheckedIOException e) {
+            // an unreadable subfolder fails lazily inside the stream; callers handle IOException
+            throw e.getCause();
         }
         try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(zipPath))) {
             for (Path file : files) {
@@ -195,7 +198,9 @@ public final class ConfigurationBackups {
 
     /**
      * Applies a scheduled restore: backs up the current config first, then writes the archive's files over it.
-     * Files the archive does not contain are kept. Returns the safety backup, empty when nothing was scheduled.
+     * Files the archive does not contain are kept. All or nothing: when a file cannot be replaced, the ones already
+     * replaced are put back and an IOException says the current config was kept. Returns the safety backup, empty
+     * when nothing was scheduled.
      */
     public static Optional<Path> applyPendingRestore(Path workingDirectory) throws IOException {
         Path pointer = workingDirectory.resolve(PENDING_RESTORE_FILE_NAME);
@@ -228,13 +233,83 @@ public final class ConfigurationBackups {
             Files.deleteIfExists(staging);
         }
 
-        extract(archive, configurationDirectory);
+        Path restoreStaging = workingDirectory.resolve("config-restore-staging-" + UUID.randomUUID());
+        try {
+            // nothing in the config changes until the whole archive has been read
+            List<Path> stagedFiles = extract(archive, restoreStaging);
+            replaceFiles(restoreStaging, stagedFiles, configurationDirectory, workingDirectory, safetyBackup);
+        } finally {
+            deleteRecursively(restoreStaging);
+        }
         log.info("Restored config backup {}; the previous config is in {}", archive, safetyBackup);
         return Optional.of(safetyBackup);
     }
 
-    private static void extract(Path archive, Path configurationDirectory) throws IOException {
+    /** Moves the staged files into the config; on failure puts back what was replaced so far. */
+    private static void replaceFiles(Path staging, List<Path> stagedFiles, Path configurationDirectory,
+                                     Path workingDirectory, Path safetyBackup) throws IOException {
+        for (Path relative : stagedFiles) {
+            Path destination = configurationDirectory.resolve(relative);
+            if (Files.isDirectory(destination)) {
+                throw new IOException("Restore stopped before changing anything: " + relative
+                        + " is a folder in the current config. The current config is kept.");
+            }
+        }
+        Path rollback = workingDirectory.resolve("config-restore-rollback-" + UUID.randomUUID());
+        record Replaced(Path relative, boolean hadOriginal) {
+        }
+        List<Replaced> replaced = new ArrayList<>();
+        try {
+            for (Path relative : stagedFiles) {
+                Path destination = configurationDirectory.resolve(relative);
+                boolean hadOriginal = Files.exists(destination);
+                if (hadOriginal) {
+                    Files.createDirectories(rollback.resolve(relative).getParent());
+                    Files.move(destination, rollback.resolve(relative));
+                }
+                replaced.add(new Replaced(relative, hadOriginal));
+                Files.createDirectories(destination.getParent());
+                Files.move(staging.resolve(relative), destination);
+            }
+        } catch (IOException | RuntimeException e) {
+            try {
+                for (int index = replaced.size() - 1; index >= 0; index--) {
+                    Replaced done = replaced.get(index);
+                    Path destination = configurationDirectory.resolve(done.relative());
+                    Files.deleteIfExists(destination);
+                    if (done.hadOriginal()) {
+                        Files.move(rollback.resolve(done.relative()), destination);
+                    }
+                }
+            } catch (IOException | RuntimeException rollbackFailure) {
+                e.addSuppressed(rollbackFailure);
+                throw new IOException("Restore failed and the config could not be put back completely. "
+                        + "Restore " + safetyBackup + " to return to the config from before the restore.", e);
+            }
+            throw new IOException("Restore failed at a file; the files already replaced were put back, "
+                    + "so the current config is kept.", e);
+        } finally {
+            deleteRecursively(rollback);
+        }
+    }
+
+    private static void deleteRecursively(Path directory) {
+        if (!Files.exists(directory)) {
+            return;
+        }
+        try (Stream<Path> paths = Files.walk(directory)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(path);
+            }
+        } catch (IOException | java.io.UncheckedIOException e) {
+            log.warn("Could not remove the restore work folder {}", directory, e);
+        }
+    }
+
+    /** Extracts the archive's files (without the caches) into the folder; returns their relative paths. */
+    private static List<Path> extract(Path archive, Path configurationDirectory) throws IOException {
         Path target = configurationDirectory.toAbsolutePath().normalize();
+        List<Path> extracted = new ArrayList<>();
         try (ZipFile zip = new ZipFile(archive.toFile())) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
@@ -254,7 +329,9 @@ public final class ConfigurationBackups {
                 if (entry.getLastModifiedTime() != null) {
                     Files.setLastModifiedTime(destination, FileTime.from(entry.getLastModifiedTime().toInstant()));
                 }
+                extracted.add(target.relativize(destination));
             }
         }
+        return extracted;
     }
 }
