@@ -1571,6 +1571,14 @@ public class ModerationReportController implements Controller<Region> {
                 reportedPlayerTableView.getSelectionModel().getSelectedItem()));
         ContextMenu reportedPlayerMenu = reportedPlayerTableView.getContextMenu();
         reportedPlayerMenu.getItems().addFirst(openGameAnalysisMenuItem);
+        // Two accounts of the report's game, e.g. the offender and a suspected second account (Ctrl+click)
+        reportedPlayerTableView.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
+        javafx.scene.control.MenuItem openPairCompareMenuItem = new javafx.scene.control.MenuItem("Open Pair Compare");
+        openPairCompareMenuItem.disableProperty().bind(
+                Bindings.size(reportedPlayerTableView.getSelectionModel().getSelectedItems()).isNotEqualTo(2));
+        openPairCompareMenuItem.setOnAction(event -> userManagementController.openPairCompare(
+                List.copyOf(reportedPlayerTableView.getSelectionModel().getSelectedItems())));
+        reportedPlayerMenu.getItems().add(1, openPairCompareMenuItem);
         // Checked on open: the User Management view may load after this one
         reportedPlayerMenu.addEventHandler(javafx.stage.WindowEvent.WINDOW_SHOWING, event ->
                 openGameAnalysisMenuItem.setDisable(reportedPlayerTableView.getSelectionModel().getSelectedItem() == null

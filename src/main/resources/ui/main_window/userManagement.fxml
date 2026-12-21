@@ -40,6 +40,12 @@
                         <TextField fx:id="userSearchTextField" onAction="#onUserSearch" promptText="Enter search text"/>
                         <HBox spacing="5" alignment="CENTER">
                             <Button text="Search" onAction="#onUserSearch" mnemonicParsing="false" alignment="CENTER_LEFT"/>
+                            <Button text="Add to Results" onAction="#onUserSearchAppend" mnemonicParsing="false"
+                                    alignment="CENTER_LEFT">
+                                <tooltip>
+                                    <Tooltip text="Search and keep the current results (Shift+Enter), e.g. to select two accounts for Compare UIDs, Shared Games or Pair Compare"/>
+                                </tooltip>
+                            </Button>
                             <Button text="Previous Search" onAction="#onUserPreviousSearch" mnemonicParsing="false"
                                     alignment="CENTER_LEFT"/>
                         </HBox>

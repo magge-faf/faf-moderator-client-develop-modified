@@ -673,6 +673,8 @@ public class LocalPreferences {
         String replayPauseLeadInSecondsTextField = "0";
         /** Empty: use the FAF client's vault folder. */
         String faModsFolderTextField = "";
+        /** Page that compares two accounts; Open Pair Compare adds ?a=<id>&b=<id>. Empty: the built-in default. */
+        String pairCompareUrlTextField = "";
 
         // TitledPanes
 

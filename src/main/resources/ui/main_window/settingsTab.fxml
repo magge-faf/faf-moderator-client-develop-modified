@@ -185,7 +185,11 @@
                                 </FXCollections>
                             </items>
                         </ComboBox>
+                        <Label styleClass="settings-field-label" text="Pair Compare URL" GridPane.columnIndex="0" GridPane.rowIndex="1"/>
+                        <TextField fx:id="pairCompareUrlTextField" prefWidth="420" GridPane.columnIndex="1" GridPane.rowIndex="1"/>
                     </GridPane>
+                    <Label styleClass="settings-help" wrapText="true"
+                           text="Right-click two selected accounts in User Management or in a report's Reported Accounts and choose Open Pair Compare. The two user ids are added as ?a=…&amp;b=…."/>
                 </VBox>
 
                 <VBox spacing="10" styleClass="settings-section" GridPane.columnIndex="0" GridPane.rowIndex="5" GridPane.columnSpan="2">

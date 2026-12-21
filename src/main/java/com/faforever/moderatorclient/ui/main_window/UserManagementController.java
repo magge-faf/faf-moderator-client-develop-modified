@@ -321,6 +321,13 @@ public class UserManagementController implements Controller<SplitPane> {
         configureFeaturedModFilter();
         userSearchTableView.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
         userSearchTableView.getSelectionModel().getSelectedItems().addListener((ListChangeListener<PlayerFX>) change -> onSelectedUser());
+        // Shift+Enter adds to the results; the filter stops the field's own Enter action from replacing them
+        userSearchTextField.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
+            if (event.getCode() == javafx.scene.input.KeyCode.ENTER && event.isShiftDown()) {
+                event.consume();
+                onUserSearchAppend();
+            }
+        });
         initializeSearchProperties();
         bindUIElementsToPreferences();
         bindForumAccountsReferenceButtonVisibility();
@@ -577,6 +584,11 @@ public class UserManagementController implements Controller<SplitPane> {
                 openGameAnalysisButton.disableProperty()));
         openGameAnalysisMenuItem.setOnAction(event -> onOpenGameAnalysis());
         userSearchTableView.getContextMenu().getItems().addFirst(openGameAnalysisMenuItem);
+        MenuItem openPairCompareMenuItem = new MenuItem("Open Pair Compare");
+        openPairCompareMenuItem.disableProperty().bind(
+                Bindings.size(userSearchTableView.getSelectionModel().getSelectedItems()).isNotEqualTo(2));
+        openPairCompareMenuItem.setOnAction(event -> openPairCompare(userSearchTableView.getSelectionModel().getSelectedItems()));
+        userSearchTableView.getContextMenu().getItems().add(1, openPairCompareMenuItem);
         ViewHelper.buildNotesTableView(userNoteTableView, userNotes, false);
         ViewHelper.buildNameHistoryTableView(userNameHistoryTableView, nameRecords);
         ViewHelper.buildBanTableView(userBansTableView, bans, false, localPreferences, userService, uiService);
@@ -846,13 +858,48 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     public void onUserSearch() {
-        clearUserSearchResults();
+        runUserSearch(false);
+    }
+
+    /** Adds the results to the table instead of replacing it, e.g. to select two accounts found separately. */
+    public void onUserSearchAppend() {
+        runUserSearch(true);
+    }
+
+    private void runUserSearch(boolean appendToResults) {
+        if (!appendToResults) {
+            clearUserSearchResults();
+        }
 
         String searchParameter = searchUserPropertyMapping.get(searchUserProperties.getValue());
         String searchPattern = userSearchTextField.getText();
 
         previousUserSearchTerm = currentUserSearchTerm;
         currentUserSearchTerm = userSearchTextField.getText();
+
+        List<String> userIds = parseUserIdList(searchPattern);
+        if (userIds.size() > 1 && (Objects.equals(searchParameter, "allInOne") || Objects.equals(searchParameter, "id"))) {
+            Task<List<PlayerFX>> idListTask = new Task<>() {
+                @Override
+                protected List<PlayerFX> call() {
+                    List<PlayerFX> found = new ArrayList<>();
+                    for (String userId : userIds) {
+                        found.addAll(userService.findUsersByAttribute("id", userId));
+                    }
+                    return found;
+                }
+            };
+            idListTask.setOnSucceeded(event -> {
+                addUserSearchResults(idListTask.getValue());
+                if (!appendToResults) {
+                    searchHighlightTerm.set(null);
+                }
+                addToSearchHistory(userSearchTextField.getText());
+            });
+            idListTask.setOnFailed(event -> log.error("User search failed", idListTask.getException()));
+            new Thread(idListTask).start();
+            return;
+        }
 
         if (Objects.equals(searchParameter, "allInOne")) {
             searchParameter = determineSearchParameter(searchPattern);
@@ -888,20 +935,44 @@ public class UserManagementController implements Controller<SplitPane> {
         };
 
         searchTask.setOnSucceeded(event -> {
-            users.addAll(searchTask.getValue());
+            addUserSearchResults(searchTask.getValue());
             searchHighlightTerm.set(finalSearchPattern);
-
-            String userSearchText = userSearchTextField.getText();
-            String currentHistory = searchHistoryTextArea.getText();
-
-            if (!currentHistory.startsWith(userSearchText + "\n")) {
-                searchHistoryTextArea.setText(userSearchText + "\n" + currentHistory);
-            }
+            addToSearchHistory(userSearchTextField.getText());
         });
 
         searchTask.setOnFailed(event -> log.error("User search failed", searchTask.getException()));
 
         new Thread(searchTask).start();
+    }
+
+    /** Opens the pair compare page for exactly two accounts, in the order they were selected. */
+    public void openPairCompare(List<PlayerFX> selected) {
+        if (selected == null || selected.size() != 2) {
+            return;
+        }
+        platformService.showDocument(PairCompareLink.build(localPreferences.getTabSettings().getPairCompareUrlTextField(),
+                selected.get(0).getId(), selected.get(1).getId()));
+    }
+
+    /** Adds accounts not yet in the table; an appended search must not list an account twice. */
+    private void addUserSearchResults(List<PlayerFX> found) {
+        Set<String> listedIds = users.stream().map(PlayerFX::getId).collect(Collectors.toSet());
+        users.addAll(found.stream().filter(player -> listedIds.add(player.getId())).toList());
+    }
+
+    private void addToSearchHistory(String userSearchText) {
+        String currentHistory = searchHistoryTextArea.getText();
+        if (!currentHistory.startsWith(userSearchText + "\n")) {
+            searchHistoryTextArea.setText(userSearchText + "\n" + currentHistory);
+        }
+    }
+
+    /** "521469, 494607" or "521469 494607" → both ids; anything that is not only ids → empty. */
+    public static List<String> parseUserIdList(String searchPattern) {
+        if (searchPattern == null || !searchPattern.trim().matches("\\d+([\\s,;]+\\d+)*")) {
+            return List.of();
+        }
+        return Arrays.stream(searchPattern.trim().split("[\\s,;]+")).distinct().toList();
     }
 
     public void searchUserByLogin(String login) {

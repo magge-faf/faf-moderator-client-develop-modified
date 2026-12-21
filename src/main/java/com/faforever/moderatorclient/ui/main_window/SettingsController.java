@@ -8,6 +8,7 @@ import com.faforever.moderatorclient.replay.ReplayStorageService;
 import com.faforever.moderatorclient.update.ApplicationUpdateService;
 import com.faforever.moderatorclient.ui.Controller;
 import com.faforever.moderatorclient.ui.MainController;
+import com.faforever.moderatorclient.ui.PairCompareLink;
 import com.faforever.moderatorclient.ui.ViewHelper;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
@@ -106,6 +107,8 @@ public class SettingsController implements Controller<Pane> {
     public TextField replayPauseLeadInSecondsTextField;
     @FXML
     public TextField faModsFolderTextField;
+    @FXML
+    public TextField pairCompareUrlTextField;
     @FXML
     public Button installReplayPauseModButton;
     @FXML
@@ -689,6 +692,16 @@ public class SettingsController implements Controller<Pane> {
             refreshReplayPauseModStatus();
         });
         refreshReplayPauseModStatus();
+
+        // Shows the default while nothing else is set; only a different URL is stored, so the default can change
+        String storedPairCompareUrl = tabSettings.getPairCompareUrlTextField();
+        pairCompareUrlTextField.setText(storedPairCompareUrl == null || storedPairCompareUrl.isBlank()
+                ? PairCompareLink.DEFAULT_BASE_URL : storedPairCompareUrl);
+        pairCompareUrlTextField.setPromptText(PairCompareLink.DEFAULT_BASE_URL);
+        pairCompareUrlTextField.textProperty().addListener((obs, oldVal, newVal) -> {
+            String trimmed = newVal == null ? "" : newVal.trim();
+            tabSettings.setPairCompareUrlTextField(trimmed.equals(PairCompareLink.DEFAULT_BASE_URL) ? "" : trimmed);
+        });
     }
 
     private void refreshReplayPauseModStatus() {
