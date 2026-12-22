@@ -3017,6 +3017,90 @@ public class ModerationReportController implements Controller<Region> {
         return replayNamesByUserId.getOrDefault(player.getId(), currentName);
     }
 
+    private static final String NOT_IN_TEAMS = "does not exist in any of the team names.";
+    private static final String RENAMED_SINCE_GAME = "[i] Renamed since this game:";
+    private static final long PREVIOUS_NAMES_TIMEOUT_SECONDS = 5;
+
+    private final Map<String, List<String>> previousNamesByUserId = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Tells which name the account had in the replay, when it was another one than now. */
+    static Optional<String> renamedInfo(String role, PlayerFX player, Map<String, String> replayNamesByUserId) {
+        String login = String.valueOf(player.getLogin());
+        String replayName = replayNameOf(player, replayNamesByUserId, login);
+        return replayName.equalsIgnoreCase(login) ? Optional.empty()
+                : Optional.of(String.format("%s %s '%s' played as '%s' (same account id).",
+                        RENAMED_SINCE_GAME, role, login, replayName));
+    }
+
+    /**
+     * What to know about the reporter's name in this game; empty when they played under their current name.
+     * The account id decides. Only without a player of that id are names compared, and then never with
+     * a name that belongs to another known account, since a given up name can be taken by someone else.
+     *
+     * @param previousNames asked only when needed; empty when the names could not be loaded
+     */
+    static Optional<String> reporterNameInfo(PlayerFX reporter, Map<String, String> replayNamesByUserId,
+                                             Set<String> teamNames, Set<String> chatNames,
+                                             java.util.function.Supplier<Optional<List<String>>> previousNames) {
+        String login = String.valueOf(reporter.getLogin());
+        if (reporter.getId() != null && replayNamesByUserId.containsKey(reporter.getId())) {
+            return renamedInfo("Reporter", reporter, replayNamesByUserId);
+        }
+        if (teamNames.contains(login)) {
+            return Optional.empty();
+        }
+
+        String warning = String.format("[!] Reporter '%s' %s ", login, NOT_IN_TEAMS);
+        if (chatNames.contains(login)) {
+            return Optional.of(warning + "The name wrote in chat, probably as an observer.");
+        }
+        Optional<List<String>> loadedNames = previousNames.get();
+        if (loadedNames.isEmpty()) {
+            return Optional.of(warning + "Previous names could not be checked.");
+        }
+        List<String> names = loadedNames.get().stream().filter(name -> !name.equalsIgnoreCase(login)).toList();
+        if (names.isEmpty()) {
+            return Optional.of(warning + "No previous names on record.");
+        }
+
+        Set<String> unidentifiedNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        unidentifiedNames.addAll(teamNames);
+        unidentifiedNames.addAll(chatNames);
+        replayNamesByUserId.values().forEach(unidentifiedNames::remove);
+        return Optional.of(warning + names.stream()
+                .filter(unidentifiedNames::contains)
+                .findFirst()
+                .map(name -> "Their previous name '" + name + "' is in this game"
+                        + (teamNames.stream().anyMatch(name::equalsIgnoreCase) ? "." : "'s chat, probably as an observer."))
+                .orElseGet(() -> "Previous names: " + String.join(", ", names)
+                        + " - none used by this account in this game."));
+    }
+
+    /** Empty when loading fails or takes too long: the chat log must not wait for the API request budget. */
+    private Optional<List<String>> previousNamesOf(PlayerFX player) {
+        String userId = player.getId();
+        if (userId == null) {
+            return Optional.empty();
+        }
+        List<String> cached = previousNamesByUserId.get(userId);
+        if (cached != null) {
+            return Optional.of(cached);
+        }
+        try {
+            return Optional.of(CompletableFuture.supplyAsync(() -> {
+                List<String> names = userService.findPreviousNames(userId);
+                previousNamesByUserId.put(userId, names);
+                return names;
+            }, BACKGROUND_EXECUTOR).get(PREVIOUS_NAMES_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Optional.empty();
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            log.warn("Could not load previous names of player {}", userId, e);
+            return Optional.empty();
+        }
+    }
+
     /** Adds the old name to the player's button when they played this game under another name. */
     private void showReplayNameHint(Button button, String role, PlayerFX player, String currentName, String replayName) {
         if (player == null || replayName == null || replayName.isBlank() || replayName.equalsIgnoreCase(currentName)) {
@@ -3282,7 +3366,8 @@ public class ModerationReportController implements Controller<Region> {
 
     List<String> keywordsPointOfInterestReplay = List.of(
             "Desynced Replay at Game Time:",
-            "does not exist in any of the team names.",
+            NOT_IN_TEAMS,
+            RENAMED_SINCE_GAME,
             "Non-Default Common Army:",
             "Cheats Enabled:"
     );
@@ -4939,20 +5024,22 @@ public class ModerationReportController implements Controller<Region> {
             report.append("[!] Non-Default Common Army: ").append(commonArmy).append("\n");
         }
 
-        if (moderationReport.getReporter() != null) {
-            String reporterLoginName = String.valueOf(moderationReport.getReporter().getLogin());
-            boolean reporterParticipated = false;
-            for (Map.Entry<String, List<String>> entry : metadata.getTeams().entrySet()) {
-                List<String> playerNames = entry.getValue();
-                if (playerNames.contains(reporterLoginName)) {
-                    reporterParticipated = true;
-                    break;
-                }
-            }
-
-            if (!reporterParticipated) {
-                report.append(String.format("[!] Reporter '%s' does not exist in any of the team names.\n", reporterLoginName));
-            }
+        Map<String, String> replayNamesByUserId = replayNamesByOwnerId(armies);
+        PlayerFX reporter = moderationReport.getReporter();
+        if (reporter != null) {
+            Set<String> teamNames = metadata.getTeams().values().stream()
+                    .flatMap(List::stream)
+                    .collect(Collectors.toSet());
+            Set<String> chatNames = replayDataParser.getChatMessages().stream()
+                    .map(ChatMessage::getSender)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet());
+            reporterNameInfo(reporter, replayNamesByUserId, teamNames, chatNames, () -> previousNamesOf(reporter))
+                    .ifPresent(line -> report.append(line).append("\n"));
+        }
+        for (PlayerFX offender : moderationReport.getReportedUsers()) {
+            renamedInfo("Offender", offender, replayNamesByUserId)
+                    .ifPresent(line -> report.append(line).append("\n"));
         }
 
         report.append("\nHost: ").append(metadata.getHost()).append("\n")

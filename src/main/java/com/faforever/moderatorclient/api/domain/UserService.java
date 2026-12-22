@@ -29,6 +29,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -132,6 +133,21 @@ public class UserService {
         if (conditions.size() == 1) return conditions.getFirst();
         QBuilder builder = ElideNavigator.qBuilder();
         return builder.or((List) conditions);
+    }
+
+    /** The names the account had before its current one, without loading anything else about the account. */
+    public List<String> findPreviousNames(@NotNull String userId) {
+        log.debug("Searching for previous names of player id: {}", userId);
+        ElideNavigatorOnCollection<Player> navigator = ElideNavigator.of(Player.class)
+                .collection()
+                .setFilter(ElideNavigator.qBuilder().string("id").eq(userId))
+                .addInclude("names");
+        return playerMapper.mapToFx(fafApi.getAll(Player.class, navigator)).stream()
+                .flatMap(player -> player.getNames().stream())
+                .map(NameRecordFX::getName)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
     }
 
     public List<PlayerFX> findLatestRegistrations() {
