@@ -15,6 +15,23 @@ class ViewHelperTest {
     private static final DateTimeFormatter DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     @Test
+    void lastEditShowsAgeOnlyForEditedReports() {
+        OffsetDateTime now = OffsetDateTime.parse("2026-12-22T12:00:00Z");
+        OffsetDateTime created = now.minusDays(3);
+
+        assertThat(ViewHelper.formatLastEdit(created, created, false, now), is("not edited"));
+        assertThat(ViewHelper.formatLastEdit(created, now.minusMinutes(5), true, now), is("5m ago"));
+        assertThat(ViewHelper.formatLastEdit(created, now.minusSeconds(5), true, now), is("just now"));
+    }
+
+    @Test
+    void lastEditIsUnknownWhenTheServerDidNotSaveTheTimeOfAnEdit() {
+        OffsetDateTime created = OffsetDateTime.parse("2024-09-27T22:09:26Z");
+
+        assertThat(ViewHelper.formatLastEdit(created, created, true, OffsetDateTime.parse("2026-12-22T12:00:00Z")), is("unknown"));
+    }
+
+    @Test
     void formatBanExpiresAtShowsPermanentForNullExpiry() {
         assertThat(ViewHelper.formatBanExpiresAt(null), is("Permanent"));
     }

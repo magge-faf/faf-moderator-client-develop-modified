@@ -145,9 +145,10 @@ public class LocalPreferences {
                 Map.entry("reporterColumn", 117.34375),
                 Map.entry("gameColumn", 69.84375),
                 Map.entry("createTimeColumn", 133.0),
+                Map.entry("lastEditColumn", 90.0),
                 Map.entry("idColumn", 48.34375)
         ));
-        backfillList(tabReports.reportTableColumnOrderTabReports, List.of("idColumn", "reporterColumn", "statusColumn", "reportedUsersColumn", "reportDescriptionColumn", "gameColumn", "incidentTimeCodeColumn", "privateNoteColumn", "moderatorPrivateNoticeColumn", "lastModeratorColumn", "createTimeColumn"));
+        backfillList(tabReports.reportTableColumnOrderTabReports, List.of("idColumn", "reporterColumn", "statusColumn", "reportedUsersColumn", "reportDescriptionColumn", "gameColumn", "incidentTimeCodeColumn", "privateNoteColumn", "moderatorPrivateNoticeColumn", "lastModeratorColumn", "createTimeColumn", "lastEditColumn"));
         backfillList(tabReports.rootSplitPaneDividerPositionsTabReports, List.of(0.5295389048991355));
         // tabRecentNotes
         backfillMap(tabRecentNotes.columnWidthsTabRecentNotes, Map.ofEntries(

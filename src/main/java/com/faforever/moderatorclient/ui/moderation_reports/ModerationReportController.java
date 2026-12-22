@@ -3782,7 +3782,7 @@ public class ModerationReportController implements Controller<Region> {
         }
     }
 
-    static String formatGameAge(OffsetDateTime playedAt, OffsetDateTime now) {
+    public static String formatGameAge(OffsetDateTime playedAt, OffsetDateTime now) {
         if (playedAt == null) {
             return "time unavailable";
         }
