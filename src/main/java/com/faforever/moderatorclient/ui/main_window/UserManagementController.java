@@ -3387,7 +3387,9 @@ public class UserManagementController implements Controller<SplitPane> {
         OffsetDateTime loadedFrom = days == null ? null : OffsetDateTime.now().minusDays(days);
         Tab reportedTab = new Tab("Reported Games", buildReportedGamesTab(dialog, player, games, loadedFrom, showOnChart,
                 reportedGames, selectedGames, () -> checkCoPlayers.accept(SCOPE_REPORTED), participantCache));
-        tabPane.getTabs().setAll(chartTab, indicatorsTab, reportedTab, dropFlagsTab, swingTab, coPlayersTab, desyncTab, thresholdsTab);
+        Tab mapModeTab = new Tab("Map / Mode", buildMapModeTab(dialog, player, games, loadedFrom, coPlayerScopes,
+                participantCache, showOnChart));
+        tabPane.getTabs().setAll(chartTab, indicatorsTab, reportedTab, dropFlagsTab, swingTab, mapModeTab, coPlayersTab, desyncTab, thresholdsTab);
         tabPane.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
 
         String modName = featuredMod == null ? "All featured mods" : featuredMod.getDisplayName();
@@ -3910,8 +3912,8 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     /**
-     * Players of games with their ratings, loaded once per analysis dialog and shared by the Reported Games and
-     * Co-Players tabs. Only touched on the FX thread.
+     * Players of games with their ratings, loaded once per analysis dialog and shared by the Reported Games,
+     * Co-Players and Map / Mode tabs. Only touched on the FX thread.
      */
     private final class ParticipantCache {
         private final Map<String, List<GameHistoryPatterns.Participant>> byGame = new HashMap<>();
@@ -3967,8 +3969,16 @@ public class UserManagementController implements Controller<SplitPane> {
             Integer after = displayedRating(journal.getMeanAfter(), journal.getDeviationAfter());
             change = before == null || after == null ? null : after - before;
         }
+        Map<String, GameHistoryPatterns.Rating> ratings = new HashMap<>();
+        if (journals != null) {
+            for (var journal : journals) {
+                if (journal.getLeaderboard() == null || journal.getMeanBefore() == null || journal.getDeviationBefore() == null) continue;
+                ratings.put(leaderboardName(journal.getLeaderboard().getTechnicalName(), journal.getLeaderboard().getNameKey()),
+                        new GameHistoryPatterns.Rating(journal.getMeanBefore(), journal.getDeviationBefore()));
+            }
+        }
         return new GameHistoryPatterns.Participant(dto.getGame().getId(), playerId, login, (int) dto.getTeam(),
-                meanBefore, deviationBefore, change);
+                meanBefore, deviationBefore, change, ratings);
     }
 
     /**
@@ -4513,9 +4523,11 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     private static String leaderboardName(LeaderboardFX lb) {
-        return lb == null ? "unknown"
-                : lb.getTechnicalName() != null ? lb.getTechnicalName()
-                : lb.getNameKey() != null ? lb.getNameKey() : "unknown";
+        return lb == null ? "unknown" : leaderboardName(lb.getTechnicalName(), lb.getNameKey());
+    }
+
+    private static String leaderboardName(String technicalName, String nameKey) {
+        return technicalName != null ? technicalName : nameKey != null ? nameKey : "unknown";
     }
 
     private static OffsetDateTime gameTime(GamePlayerStatsFX stats) {
@@ -4755,6 +4767,248 @@ public class UserManagementController implements Controller<SplitPane> {
             scope.setValue(scopeName);
             analyze.run();
         });
+    }
+
+    /** Most co-players listed on the Map / Mode tab; the split is recalculated on every selection. */
+    private static final int MAX_CO_PLAYER_SPLITS = 15;
+
+    /**
+     * Map / Mode: the player's skill per map or mode from everyone else's ratings, whether a rating swing happened on
+     * maps they already knew, and how they perform with and without their frequent co-players.
+     *
+     * @param loadedFrom games before this were not loaded; null when the whole history is loaded
+     */
+    private VBox buildMapModeTab(Dialog<?> dialog, PlayerFX player, List<GamePlayerStatsFX> newestFirst,
+                                 OffsetDateTime loadedFrom, Map<String, ObjectProperty<List<GamePlayerStatsFX>>> periods,
+                                 ParticipantCache participantCache,
+                                 java.util.function.Consumer<List<GamePlayerStatsFX>> showOnChart) {
+        final String byMap = "Map", byMode = "Mode", byBoth = "Map and mode";
+        var byLeaderboard = ratingPointsByLeaderboard(newestFirst);
+        ComboBox<String> leaderboardChoice = new ComboBox<>(FXCollections.observableArrayList(byLeaderboard.keySet()));
+        leaderboardChoice.setConverter(new StringConverter<>() {
+            @Override public String toString(String name) {
+                return name == null ? "" : String.format("%s (%,d games)", name, byLeaderboard.get(name).size());
+            }
+            @Override public String fromString(String s) { return s; }
+        });
+        leaderboardChoice.setValue(byLeaderboard.entrySet().stream()
+                .max(Comparator.comparingInt(e -> e.getValue().size()))
+                .map(Map.Entry::getKey).orElse(null));
+        ComboBox<String> grouping = new ComboBox<>(FXCollections.observableArrayList(byMap, byMode, byBoth));
+        grouping.setValue(byMap);
+        ComboBox<String> period = new ComboBox<>(FXCollections.observableArrayList(periods.keySet()));
+        period.setValue(SCOPE_SWING);
+        Button loadButton = new Button("Load Ratings");
+        loadButton.setMinWidth(Region.USE_PREF_SIZE);
+        javafx.scene.layout.FlowPane controls = new javafx.scene.layout.FlowPane(8, 6,
+                new Label("Leaderboard"), leaderboardChoice, new Label("Group by"), grouping,
+                new Label("Period"), period, loadButton);
+        controls.setAlignment(Pos.CENTER_LEFT);
+
+        Label summary = new Label();
+        summary.setWrapText(true);
+        summary.setMinHeight(Region.USE_PREF_SIZE);
+        // Skill is a TrueSkill mean; shown minus three typical deviations so it reads like a displayed rating
+        javafx.beans.property.DoubleProperty displayShift = new javafx.beans.property.SimpleDoubleProperty();
+        java.util.function.Function<MapModePerformance.Performance, String> skillText =
+                p -> formatPerformance(p, displayShift.get());
+
+        TableView<MapModePerformance.ContextRow<GamePlayerStatsFX>> contextTable = new TableView<>();
+        contextTable.setPrefHeight(230);
+        contextTable.getColumns().addAll(List.of(
+                textColumn("Map / mode", 190, r -> r.context()),
+                textColumn("Games before", 90, r -> String.valueOf(r.gamesBefore())),
+                textColumn("Skill before", 110, r -> skillText.apply(r.before())),
+                textColumn("Games in period", 105, r -> String.valueOf(r.gamesDuring())),
+                textColumn("Skill in period", 110, r -> r.gamesDuring() == 0 ? "" : skillText.apply(r.during())),
+                textColumn("Rating in period", 105, r -> r.gamesDuring() == 0 ? "" : String.format("%+d", r.periodRatingChange())),
+                textColumn("Games", 55, r -> String.valueOf(r.games().size())),
+                textColumn("Skill, all games", 110, r -> skillText.apply(r.overall())),
+                textColumn("Expected wins", 95, r -> String.format("%.1f", r.overall().expectedWins())),
+                textColumn("Won", 45, r -> String.valueOf(r.overall().wins()))));
+        sortNumerically(contextTable, "Games", "Expected wins", "Won", "Skill, all games", "Games before", "Skill before",
+                "Games in period", "Rating in period", "Skill in period");
+
+        TableView<MapModePerformance.CoPlayerSplit> coTable = new TableView<>();
+        coTable.setPrefHeight(170);
+        coTable.setPlaceholder(new Label("No frequent co-players in these games."));
+        coTable.getColumns().addAll(List.of(
+                textColumn("Player", 170, c -> c.login() == null ? c.playerId() : c.login()),
+                textColumn("Games as ally", 95, c -> String.valueOf(c.asAlly().games())),
+                textColumn("Skill with ally", 130, c -> skillText.apply(c.asAlly())),
+                textColumn("Games against", 95, c -> String.valueOf(c.asOpponent().games())),
+                textColumn("Skill against", 130, c -> skillText.apply(c.asOpponent())),
+                textColumn("Games without", 95, c -> String.valueOf(c.without().games())),
+                textColumn("Skill without", 130, c -> skillText.apply(c.without()))));
+        sortNumerically(coTable, "Games as ally", "Skill with ally", "Games against", "Skill against",
+                "Games without", "Skill without");
+        Label coTitle = new Label();
+        CheckBox periodOnly = new CheckBox("Only games in the period");
+        Button showGamesButton = new Button("Show Games on Chart");
+        showGamesButton.disableProperty().bind(contextTable.getSelectionModel().selectedItemProperty().isNull());
+        Button allMapsButton = new Button("Clear Row Selection");
+        allMapsButton.disableProperty().bind(contextTable.getSelectionModel().selectedItemProperty().isNull());
+        allMapsButton.setOnAction(e -> contextTable.getSelectionModel().clearSelection());
+        HBox coActions = new HBox(8, coTitle, periodOnly, showGamesButton, allMapsButton);
+        coActions.setAlignment(Pos.CENTER_LEFT);
+
+        java.util.function.Supplier<Set<GamePlayerStatsFX>> periodGames = () -> {
+            Set<GamePlayerStatsFX> chosen = Collections.newSetFromMap(new IdentityHashMap<>());
+            chosen.addAll(periods.get(period.getValue()).get());
+            return chosen;
+        };
+        showGamesButton.setOnAction(e -> {
+            Set<GamePlayerStatsFX> chosen = periodGames.get();
+            showOnChart.accept(contextTable.getSelectionModel().getSelectedItem().games().stream()
+                    .map(MapModePerformance.ContextGame::item)
+                    .filter(g -> !periodOnly.isSelected() || chosen.contains(g)).toList());
+        });
+
+        Runnable refreshCoPlayers = () -> {
+            var selected = contextTable.getSelectionModel().getSelectedItem();
+            Set<GamePlayerStatsFX> chosen = periodGames.get();
+            List<MapModePerformance.SkillGame> games = MapModePerformance.skillGames(
+                    (selected == null ? contextTable.getItems().stream() : java.util.stream.Stream.of(selected))
+                            .flatMap(r -> r.games().stream())
+                            .filter(g -> !periodOnly.isSelected() || chosen.contains(g.item())).toList());
+            coTitle.setText(String.format("Frequent co-players: %s, %,d games",
+                    selected == null ? "all rows" : selected.context(), games.size()));
+            coTable.getItems().setAll(MapModePerformance.coPlayerSplits(games, recurringThreshold(games.size()),
+                    MAX_CO_PLAYER_SPLITS));
+        };
+
+        BooleanProperty loading = new SimpleBooleanProperty(false);
+        java.util.function.Supplier<List<String>> gameIds = () -> byLeaderboard
+                .getOrDefault(leaderboardChoice.getValue(), List.of()).stream()
+                .map(p -> p.item().getGame()).filter(Objects::nonNull).map(GameFX::getId).filter(Objects::nonNull).toList();
+        Runnable recompute = () -> {
+            if (loading.get()) return;
+            String leaderboard = leaderboardChoice.getValue();
+            var points = byLeaderboard.getOrDefault(leaderboard, List.of());
+            long missing = participantCache.missingCount(gameIds.get());
+            loadButton.setDisable(missing == 0);
+            if (points.isEmpty() || missing > 0) {
+                contextTable.getItems().clear();
+                contextTable.setPlaceholder(new Label(points.isEmpty() ? "No rating data." : "Ratings are not loaded yet."));
+                summary.setText(points.isEmpty() ? "No rating data for these games." : String.format(
+                        "Press Load Ratings to load every player's rating for %,d games.", missing));
+                refreshCoPlayers.run();
+                return;
+            }
+            List<MapModePerformance.ContextGame<GamePlayerStatsFX>> games = new ArrayList<>();
+            for (var point : points) {
+                GameFX game = point.item().getGame();
+                if (game == null || game.getId() == null) continue;
+                List<GameHistoryPatterns.Participant> players = participantCache.of(game.getId());
+                String map = MapModePerformance.mapGroup(game.getMapVersion() == null || game.getMapVersion().getMap() == null
+                        ? null : game.getMapVersion().getMap().getDisplayName());
+                String mode = (game.getFeaturedMod() == null ? "Unknown mod" : game.getFeaturedMod().getDisplayName())
+                        + " " + MapModePerformance.teamSizes(players, player.getId());
+                String context = byMap.equals(grouping.getValue()) ? map
+                        : byMode.equals(grouping.getValue()) ? mode : map + " | " + mode;
+                games.add(new MapModePerformance.ContextGame<>(point.item(), context, point.after() - point.before(),
+                        MapModePerformance.skillGame(wonGame(point.item()), players, player.getId(), leaderboard).orElse(null)));
+            }
+            double[] deviations = MapModePerformance.skillGames(games).stream()
+                    .mapToDouble(MapModePerformance.SkillGame::ownDeviation).sorted().toArray();
+            displayShift.set(deviations.length == 0 ? 0 : 3 * deviations[deviations.length / 2]);
+            Set<GamePlayerStatsFX> chosen = periodGames.get();
+            var rows = MapModePerformance.contextRows(games, chosen::contains);
+            contextTable.getSelectionModel().clearSelection();
+            contextTable.getItems().setAll(rows);
+            summary.setText(mapModeSummary(rows, games.size(), deviations.length, loadedFrom));
+            refreshCoPlayers.run();
+        };
+        loadButton.setOnAction(e -> {
+            List<String> ids = gameIds.get();
+            long missing = participantCache.missingCount(ids);
+            loading.set(true);
+            controls.setDisable(true);
+            summary.setText(String.format("Loading players of %,d games...", missing));
+            participantCache.load(ids, processed -> Platform.runLater(() -> {
+                        if (loading.get()) summary.setText(String.format("Loading players: %,d of %,d games", processed, missing));
+                    }))
+                    .whenComplete((ignored, error) -> {
+                        loading.set(false);
+                        controls.setDisable(false);
+                        if (!dialog.isShowing()) return;
+                        recompute.run();
+                        if (error != null) {
+                            log.warn("Could not load game participants for player {}", player.getId(), error);
+                            summary.setText("Could not load game participants. Try again.");
+                        }
+                    });
+        });
+        leaderboardChoice.valueProperty().addListener((obs, o, n) -> recompute.run());
+        grouping.valueProperty().addListener((obs, o, n) -> recompute.run());
+        period.valueProperty().addListener((obs, o, n) -> recompute.run());
+        periods.forEach((name, games) -> games.addListener((obs, o, n) -> {
+            if (name.equals(period.getValue())) recompute.run();
+        }));
+        contextTable.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> refreshCoPlayers.run());
+        periodOnly.selectedProperty().addListener((obs, o, n) -> refreshCoPlayers.run());
+        recompute.run();
+
+        Label hint = new Label(String.format("Skill is the rating that explains the results given everyone else's ratings; "
+                        + "this player's own rating is not used. ± is the 95%% range; under %d games no estimate is shown. "
+                        + "A period picked because it was extreme always looks somewhat worse (drop) or better (rise) than usual, "
+                        + "and boosted or smurfing co-players distort the estimate. This is a lead to check, not proof. "
+                        + "Differently named versions of a map are separate rows.", MapModePerformance.MIN_GAMES));
+        hint.setStyle("-fx-text-fill: gray; -fx-font-size: 11;");
+        hint.setWrapText(true);
+        hint.setMinHeight(Region.USE_PREF_SIZE);
+        VBox content = new VBox(8, controls, summary, contextTable, coActions, coTable, hint);
+        content.setPadding(new Insets(12));
+        VBox.setVgrow(contextTable, javafx.scene.layout.Priority.ALWAYS);
+        VBox.setVgrow(coTable, javafx.scene.layout.Priority.ALWAYS);
+        return content;
+    }
+
+    /** Where the period's rating change happened, and whether the player changed on the same maps or modes. */
+    private static String mapModeSummary(List<MapModePerformance.ContextRow<GamePlayerStatsFX>> rows, int games, int usable,
+                                         OffsetDateTime loadedFrom) {
+        StringBuilder text = new StringBuilder(String.format("%,d of %,d games have usable team odds.", usable, games));
+        var played = rows.stream().filter(r -> r.gamesDuring() > 0).toList();
+        if (played.isEmpty()) return text.append(" The period has no games on this leaderboard.").toString();
+        var familiar = played.stream().filter(MapModePerformance.ContextRow::familiar).toList();
+        var fresh = played.stream().filter(r -> !r.familiar()).toList();
+        text.append(String.format("%nPeriod: %+d rating in %d games. Familiar (%d+ games before): %+d in %d games. "
+                        + "New or rarely played: %+d in %d games.",
+                played.stream().mapToInt(MapModePerformance.ContextRow::periodRatingChange).sum(),
+                played.stream().mapToInt(MapModePerformance.ContextRow::gamesDuring).sum(), MapModePerformance.FAMILIAR_GAMES,
+                familiar.stream().mapToInt(MapModePerformance.ContextRow::periodRatingChange).sum(),
+                familiar.stream().mapToInt(MapModePerformance.ContextRow::gamesDuring).sum(),
+                fresh.stream().mapToInt(MapModePerformance.ContextRow::periodRatingChange).sum(),
+                fresh.stream().mapToInt(MapModePerformance.ContextRow::gamesDuring).sum()));
+        text.append(MapModePerformance.changeOnSameContexts(played)
+                .map(c -> String.format("%nSame rows, period against before (%d compared): %+.0f ± %.0f skill. %s", c.contexts(),
+                        c.value(), c.error(), c.clear() ? "The change also shows on the same rows, so switching alone does not explain it."
+                                : "No clear change on the same rows."))
+                .orElse(String.format("%nSame rows, period against before: too few games in both to compare.")));
+        if (loadedFrom != null) {
+            text.append(String.format("%nOnly games since %s are loaded, so familiar maps can look new.",
+                    loadedFrom.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))));
+        }
+        return text.toString();
+    }
+
+    /** Leads with the number so the column sorts by it. */
+    private static String formatPerformance(MapModePerformance.Performance p, double displayShift) {
+        if (!p.usable()) return p.games() == 0 ? "" : "too few games";
+        double rating = p.skill() - displayShift;
+        return switch (p.bound()) {
+            case ESTIMATE -> String.format("%.0f ± %.0f", rating, p.error());
+            case AT_LEAST -> String.format("%.0f or more", rating);
+            case AT_MOST -> String.format("%.0f or less", rating);
+        };
+    }
+
+    private static <S> TableColumn<S, String> textColumn(String title, double width,
+                                                         java.util.function.Function<S, String> value) {
+        TableColumn<S, String> column = new TableColumn<>(title);
+        column.setCellValueFactory(d -> new SimpleStringProperty(value.apply(d.getValue())));
+        column.setPrefWidth(width);
+        return column;
     }
 
     private static int recurringThreshold(int scopeSize) {

@@ -195,12 +195,21 @@ final class GameHistoryPatterns {
     /**
      * One player of a game. {@code playerId} is null for AI players. The rating fields are null when the game was
      * unrated or the rating was not loaded; {@code ratingChange} is in displayed rating (mean - 3 * deviation).
+     * {@code ratings} holds the rating before the game per leaderboard, as a game can count for several.
      */
     record Participant(String gameId, String playerId, String login, Integer team,
-                       Double meanBefore, Double deviationBefore, Integer ratingChange) {
+                       Double meanBefore, Double deviationBefore, Integer ratingChange, Map<String, Rating> ratings) {
+        Participant(String gameId, String playerId, String login, Integer team,
+                    Double meanBefore, Double deviationBefore, Integer ratingChange) {
+            this(gameId, playerId, login, team, meanBefore, deviationBefore, ratingChange, Map.of());
+        }
+
         Participant(String gameId, String playerId, String login, Integer team) {
             this(gameId, playerId, login, team, null, null, null);
         }
+    }
+
+    record Rating(double mean, double deviation) {
     }
 
     /** FAF's TrueSkill performance spread (beta), half the starting deviation of 500. */

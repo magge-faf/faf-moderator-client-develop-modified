@@ -50,6 +50,12 @@ public class NewFeatureBadgeService {
     }
 
     static final List<Feature> FEATURES = List.of(
+            new Feature("game-analysis-map-mode",
+                    "Game Analysis has a Map / Mode tab: it estimates the player's skill per map and mode, shows whether"
+                            + " a rating swing happened on new or familiar maps, and compares results with and without"
+                            + " frequent co-players.",
+                    List.of("userManagementTab"),
+                    List.of("openGameAnalysisButton")),
             new Feature("smurf-check-recent-workers",
                     "Check For Smurf Accounts checks several accounts at once with the bulk lookup workers"
                             + " (default 10, set in the user tab's Settings) and loads only recently active"
