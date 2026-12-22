@@ -117,6 +117,7 @@
                         <VBox prefWidth="240.0" spacing="8.0" styleClass="irc-panel">
                             <children>
                                 <Label fx:id="usersHeaderLabel" text="Users (0 online)" styleClass="irc-section-title"/>
+                                <CheckBox fx:id="showOfflineUsersCheckBox" mnemonicParsing="false" text="Show offline members"/>
                                 <TextField fx:id="userSearchField" promptText="Search users"/>
                                 <Button fx:id="pmSelectedUserButton" mnemonicParsing="false" onAction="#openPrivateMessage" text="PM selected"/>
                                 <Label text="Manual kick target" styleClass="irc-section-title"/>

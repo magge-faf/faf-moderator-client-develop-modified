@@ -13,6 +13,10 @@ import com.faforever.moderatorclient.ui.data_cells.TextAreaTableCell;
 import com.faforever.moderatorclient.ui.data_cells.UrlImageViewTableCell;
 import com.faforever.moderatorclient.ui.domain.*;
 import com.faforever.moderatorclient.ui.main_window.SmurfManagementController;
+import com.faforever.moderatorclient.ui.moderation_reports.ModerationReportController;
+import javafx.animation.Animation;
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -20,6 +24,7 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.faforever.moderatorclient.ui.domain.UniqueIdAssignmentFx;
 
 import javafx.beans.binding.Bindings;
+import javafx.beans.binding.StringBinding;
 import javafx.beans.property.ReadOnlyIntegerWrapper;
 import javafx.beans.property.SimpleObjectProperty;
 import javafx.beans.property.SimpleStringProperty;
@@ -344,13 +349,7 @@ public class ViewHelper {
         extractors.put(banStatusColumn, BanInfoFX::getBanStatus);
 
         TableColumn<BanInfoFX, String> banDurationColumn = new TableColumn<>("Duration");
-        banDurationColumn.setCellValueFactory(o -> Bindings.createStringBinding(() -> {
-            BanInfoFX banInfo = o.getValue();
-            return switch (banInfo.getDuration()) {
-                case PERMANENT -> "PERMANENT";
-                case TEMPORARY -> formatCompactBanDuration(banInfo);
-            };
-        }, o.getValue().durationProperty()));
+        banDurationColumn.setCellValueFactory(o -> banDurationText(o.getValue()));
         tableView.getColumns().add(banDurationColumn);
         extractors.put(banDurationColumn, BanInfoFX::getDuration);
 
@@ -438,6 +437,14 @@ public class ViewHelper {
         tableView.getColumns().add(updateTimeColumn);
 
         applyCopyContextMenus(tableView, extractors);
+    }
+
+    /** Observes the expiry itself: a binding hears of further changes only from a property it reads. */
+    static StringBinding banDurationText(BanInfoFX banInfo) {
+        return Bindings.createStringBinding(() -> switch (banInfo.getDuration()) {
+            case PERMANENT -> "PERMANENT";
+            case TEMPORARY -> formatCompactBanDuration(banInfo);
+        }, banInfo.expiresAtProperty());
     }
 
     private static String formatCompactBanDuration(BanInfoFX banInfo) {
@@ -3163,6 +3170,53 @@ public class ViewHelper {
         }).orElse(null);
     }
 
+    /** How long ago a report was last edited, with the exact time as tooltip. */
+    private static class LastEditCell extends TableCell<ModerationReportFX, OffsetDateTime> {
+        private static final String STYLE_CLASS = "last-edit-cell";
+
+        private LastEditCell() {
+            getStyleClass().add(STYLE_CLASS);
+        }
+
+        @Override
+        protected void updateItem(OffsetDateTime item, boolean empty) {
+            super.updateItem(item, empty);
+            showAge();
+        }
+
+        private void showAge() {
+            ModerationReportFX report = getTableRow() == null ? null : getTableRow().getItem();
+            OffsetDateTime editedAt = getItem();
+            if (isEmpty() || report == null || editedAt == null) {
+                setText(null);
+                setTooltip(null);
+                return;
+            }
+            boolean handled = report.getLastModerator() != null
+                    || (report.getReportStatus() != null && report.getReportStatus() != ModerationReportStatus.AWAITING);
+            String text = formatLastEdit(report.getCreateTime(), editedAt, handled, OffsetDateTime.now());
+            setText(text);
+            setTooltip(new Tooltip(UNKNOWN_EDIT_TIME.equals(text)
+                    ? "A moderator edited this report, but the server did not save the time. This affects older reports."
+                    : DT_DATETIME.format(editedAt.atZoneSameInstant(ZoneId.systemDefault()))));
+        }
+    }
+
+    private static final String UNKNOWN_EDIT_TIME = "unknown";
+
+    /**
+     * The server sets the edit time of a new report to its creation time. Until a server fix of April 2025 it also
+     * stayed that way when a moderator edited the report, so equal times mean "not edited" only for unhandled ones.
+     *
+     * @param handled whether a moderator has edited the report
+     */
+    static String formatLastEdit(@Nullable OffsetDateTime createdAt, OffsetDateTime editedAt, boolean handled, OffsetDateTime now) {
+        if (createdAt != null && Duration.between(createdAt, editedAt).toSeconds() < 1) {
+            return handled ? UNKNOWN_EDIT_TIME : "not edited";
+        }
+        return ModerationReportController.formatGameAge(editedAt, now);
+    }
+
     public static void buildModerationReportTableView(
             TableView<ModerationReportFX> tableView,
             ObservableList<ModerationReportFX> items,
@@ -3440,6 +3494,19 @@ public class ViewHelper {
         createTimeColumn.setId("createTimeColumn");
         tableView.getColumns().add(createTimeColumn);
         extractors.put(createTimeColumn, ModerationReportFX::getCreateTime);
+
+        TableColumn<ModerationReportFX, OffsetDateTime> lastEditColumn = new TableColumn<>("Last edit");
+        lastEditColumn.setCellValueFactory(param -> param.getValue().updateTimeProperty());
+        lastEditColumn.setCellFactory(column -> new LastEditCell());
+        lastEditColumn.setPrefWidth(90);
+        lastEditColumn.setId("lastEditColumn");
+        tableView.getColumns().add(lastEditColumn);
+        extractors.put(lastEditColumn, ModerationReportFX::getUpdateTime);
+        // "5m ago" gets old while the table just stands there; only the cells on screen are updated
+        Timeline everyMinute = new Timeline(new KeyFrame(javafx.util.Duration.minutes(1), event ->
+                tableView.lookupAll("." + LastEditCell.STYLE_CLASS).forEach(cell -> ((LastEditCell) cell).showAge())));
+        everyMinute.setCycleCount(Animation.INDEFINITE);
+        everyMinute.play();
 
         applyCopyContextMenus(tableView, extractors);
     }

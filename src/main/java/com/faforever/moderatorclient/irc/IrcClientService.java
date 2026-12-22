@@ -7,6 +7,7 @@ import net.engio.mbassy.listener.Handler;
 import org.kitteh.irc.client.library.element.MessageTag;
 import org.kitteh.irc.client.library.element.MessageTag.MsgId;
 import org.kitteh.irc.client.library.element.MessageTag.Time;
+import org.kitteh.irc.client.library.element.User;
 import org.kitteh.irc.client.library.event.batch.ClientBatchEndEvent;
 import org.kitteh.irc.client.library.event.batch.ClientBatchStartEvent;
 import org.kitteh.irc.client.library.event.channel.ChannelJoinEvent;
@@ -14,8 +15,8 @@ import org.kitteh.irc.client.library.event.channel.ChannelMessageEvent;
 import org.kitteh.irc.client.library.event.channel.ChannelModeEvent;
 import org.kitteh.irc.client.library.event.channel.ChannelPartEvent;
 import org.kitteh.irc.client.library.event.channel.ChannelTopicEvent;
-import org.kitteh.irc.client.library.event.channel.ChannelUsersUpdatedEvent;
 import org.kitteh.irc.client.library.event.client.ClientNegotiationCompleteEvent;
+import org.kitteh.irc.client.library.event.client.ClientReceiveCommandEvent;
 import org.kitteh.irc.client.library.event.client.ClientReceiveNumericEvent;
 import org.kitteh.irc.client.library.event.helper.ClientReceiveServerMessageEvent;
 import org.kitteh.irc.client.library.event.client.NickRejectedEvent;
@@ -29,13 +30,14 @@ import org.kitteh.irc.client.library.event.user.UserNickChangeEvent;
 import org.kitteh.irc.client.library.event.user.UserQuitEvent;
 import org.kitteh.irc.client.library.element.mode.ChannelUserMode;
 import org.kitteh.irc.client.library.element.mode.ModeStatus.Action;
+import org.kitteh.irc.client.library.feature.ActorTracker;
+import org.kitteh.irc.client.library.Client;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.concurrent.CompletableFuture;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -566,9 +568,10 @@ public class IrcClientService implements IrcClient, DisposableBean {
         String channel = event.getChannel().getName();
         if (event.getClient().isUser(event.getUser())) {
             channelManager.markJoined(channel);
-            requestChannelUsers(channel);
+            userManager.startNames(channel); // the server lists the members right after the join
         }
         userManager.addUser(channel, event.getUser().getNick());
+        userManager.setOnline(event.getUser().getNick(), true);
         IrcChannelNotificationEvent parsedEvent = messageParser.parseJoin(event);
         channelManager.addNotification(channel, parsedEvent.actor(), parsedEvent.message(), parsedEvent.type(), parsedEvent.timestamp(), true);
         eventDispatcher.dispatch(parsedEvent);
@@ -599,11 +602,23 @@ public class IrcClientService implements IrcClient, DisposableBean {
         eventDispatcher.dispatch(parsedEvent);
     }
 
-    @Handler
-    public void onChannelUsersUpdated(ChannelUsersUpdatedEvent event) {
-        String channel = event.getChannel().getName();
-        userManager.replaceUsers(channel, event.getChannel().getNicknames());
-        dispatchUserList(channel);
+    /**
+     * The IRC library does not know the channel members, see {@link ConnectionManager}, but rejects a nick change or
+     * kick of a user it does not know. This runs before the library handles the line.
+     * The server reports with AWAY that a user has disconnected, or without a message that the user is back.
+     */
+    @Handler(priority = Integer.MAX_VALUE)
+    public void onUserCommand(ClientReceiveCommandEvent event) {
+        ActorTracker tracker = ((Client.WithManagement) event.getClient()).getActorTracker();
+        if ("NICK".equalsIgnoreCase(event.getCommand()) && event.getActor() instanceof User user) {
+            tracker.trackUser(user);
+        } else if ("AWAY".equalsIgnoreCase(event.getCommand()) && event.getActor() instanceof User user) {
+            userManager.setOnline(user.getNick(), event.getParameters().isEmpty() || event.getParameters().getFirst().isBlank());
+            userManager.channelsContaining(user.getNick()).forEach(this::dispatchUserList);
+        } else if ("KICK".equalsIgnoreCase(event.getCommand()) && event.getParameters().size() >= 2
+                && tracker.getActor(event.getParameters().get(1) + "!unknown@unknown") instanceof User kicked) {
+            tracker.trackUser(kicked);
+        }
     }
 
     @Handler
@@ -636,8 +651,7 @@ public class IrcClientService implements IrcClient, DisposableBean {
 
     @Handler
     public void onUserNickChange(UserNickChangeEvent event) {
-        Set<String> channels = new LinkedHashSet<>(event.getOldUser().getChannels());
-        channels.addAll(event.getNewUser().getChannels());
+        List<String> channels = userManager.channelsContaining(event.getOldUser().getNick());
         userManager.renameUser(event.getOldUser().getNick(), event.getNewUser().getNick());
         for (String channel : channels) {
             IrcChannelNotificationEvent parsedEvent = messageParser.parseNickChange(channel, event);
@@ -656,14 +670,23 @@ public class IrcClientService implements IrcClient, DisposableBean {
 
     @Handler
     public void onNumeric(ClientReceiveNumericEvent event) {
-        messageParser.parseWhoUser(event).ifPresent(whoUser -> {
-            if (desiredChannels.contains(whoUser.channel())) {
-                userManager.addWhoUser(whoUser.channel(), whoUser.nick());
+        messageParser.parseNames(event).ifPresent(names -> {
+            if (desiredChannels.contains(names.channel())) {
+                names.nicks().forEach(nick -> userManager.addName(names.channel(), nick));
             }
         });
-        messageParser.parseWhoComplete(event).ifPresent(channel -> {
+        messageParser.parseNamesComplete(event).ifPresent(channel -> {
             if (desiredChannels.contains(channel)) {
-                userManager.completeWhoQuery(channel);
+                userManager.completeNames(channel);
+                dispatchUserList(channel);
+                connectionManager.requestPresence(channel);
+            }
+        });
+        messageParser.parsePresence(event).ifPresent(presence ->
+                userManager.setOnline(presence.nick(), presence.online()));
+        messageParser.parsePresenceComplete(event).ifPresent(channel -> {
+            if (desiredChannels.contains(channel)) {
+                userManager.markPresenceKnown(channel);
                 dispatchUserList(channel);
             }
         });
@@ -773,11 +796,6 @@ public class IrcClientService implements IrcClient, DisposableBean {
             channelManager.markLeft(channel);
             dispatchUserList(channel);
         });
-    }
-
-    private void requestChannelUsers(String channel) {
-        userManager.startWhoQuery(channel);
-        connectionManager.sendRawLine("WHO " + channel);
     }
 
     private String normalizeTarget(String target) {

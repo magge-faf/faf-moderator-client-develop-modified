@@ -13,19 +13,23 @@ import javafx.collections.ObservableSet;
 
 import java.time.OffsetDateTime;
 
+/**
+ * All loaded reports together hold many thousand players, most of them only ever shown by name. What few players
+ * need is therefore created on first use. Those accessors are synchronized as background tasks read players too.
+ */
 public class PlayerFX extends AbstractEntityFX {
 
     private final StringProperty login;
     private final StringProperty email;
     private final StringProperty userAgent;
     private final StringProperty recentIpAddress;
-    private final StringProperty representation;
     private final ObjectProperty<OffsetDateTime> lastLogin;
-    private final ObservableSet<UniqueIdAssignmentFx> uniqueIdAssignments;
-    private final ObservableSet<AccountLinkFx> accountLinks;
-    private final ObservableList<NameRecordFX> names;
-    private final ObservableList<BanInfoFX> bans;
-    private final ObservableList<AvatarAssignmentFX> avatarAssignments;
+    private StringProperty representation;
+    private ObservableSet<UniqueIdAssignmentFx> uniqueIdAssignments;
+    private ObservableSet<AccountLinkFx> accountLinks;
+    private ObservableList<NameRecordFX> names;
+    private ObservableList<BanInfoFX> bans;
+    private ObservableList<AvatarAssignmentFX> avatarAssignments;
 
     public PlayerFX() {
         login = new SimpleStringProperty();
@@ -33,15 +37,6 @@ public class PlayerFX extends AbstractEntityFX {
         userAgent = new SimpleStringProperty();
         recentIpAddress = new SimpleStringProperty();
         lastLogin = new SimpleObjectProperty<>();
-
-        representation = new SimpleStringProperty();
-        representation.bind(Bindings.concat(login, " [id ", idProperty(), "]"));
-
-        names = FXCollections.observableArrayList();
-        bans = FXCollections.observableArrayList();
-        avatarAssignments = FXCollections.observableArrayList();
-        uniqueIdAssignments = FXCollections.observableSet();
-        accountLinks = FXCollections.observableSet();
     }
 
     public String getLogin() {
@@ -95,73 +90,100 @@ public class PlayerFX extends AbstractEntityFX {
     }
 
     public String getRepresentation() {
-        return representation.get();
+        return getLogin() + " [id " + getId() + "]";
     }
 
-    public StringProperty representationProperty() {
+    public synchronized StringProperty representationProperty() {
+        if (representation == null) {
+            representation = new SimpleStringProperty();
+            representation.bind(Bindings.concat(login, " [id ", idProperty(), "]"));
+        }
         return representation;
     }
 
-    public ObservableList<NameRecordFX> getNames() {
+    public synchronized ObservableList<NameRecordFX> getNames() {
+        if (names == null) {
+            names = FXCollections.observableArrayList();
+        }
         return names;
     }
 
-    public void setNames(ObservableList<NameRecordFX> nameRecordFXObservableList) {
-        names.clear();
-        if (nameRecordFXObservableList != null) {
-            names.addAll(nameRecordFXObservableList);
+    public synchronized void setNames(ObservableList<NameRecordFX> nameRecordFXObservableList) {
+        if (names != null) {
+            names.clear();
+        }
+        if (nameRecordFXObservableList != null && !nameRecordFXObservableList.isEmpty()) {
+            getNames().addAll(nameRecordFXObservableList);
         }
     }
 
-    public ObservableSet<UniqueIdAssignmentFx> getUniqueIdAssignments() {
+    public synchronized ObservableSet<UniqueIdAssignmentFx> getUniqueIdAssignments() {
+        if (uniqueIdAssignments == null) {
+            uniqueIdAssignments = FXCollections.observableSet();
+        }
         return uniqueIdAssignments;
     }
 
-    public void setUniqueIdAssignments(ObservableSet<UniqueIdAssignmentFx> uniqueIdAssignmentsList) {
-        uniqueIdAssignments.clear();
-
-        if (uniqueIdAssignmentsList != null) {
-            uniqueIdAssignments.addAll(uniqueIdAssignmentsList);
+    public synchronized void setUniqueIdAssignments(ObservableSet<UniqueIdAssignmentFx> uniqueIdAssignmentsList) {
+        if (uniqueIdAssignments != null) {
+            uniqueIdAssignments.clear();
+        }
+        if (uniqueIdAssignmentsList != null && !uniqueIdAssignmentsList.isEmpty()) {
+            getUniqueIdAssignments().addAll(uniqueIdAssignmentsList);
         }
     }
 
-    public ObservableSet<AccountLinkFx> getAccountLinks() {
+    public synchronized ObservableSet<AccountLinkFx> getAccountLinks() {
+        if (accountLinks == null) {
+            accountLinks = FXCollections.observableSet();
+        }
         return accountLinks;
     }
 
-    public void setAccountLinks(ObservableSet<AccountLinkFx> accountLinkFxObservableList) {
-        accountLinks.clear();
-
-        if (accountLinkFxObservableList != null) {
-            accountLinks.addAll(accountLinkFxObservableList);
+    public synchronized void setAccountLinks(ObservableSet<AccountLinkFx> accountLinkFxObservableList) {
+        if (accountLinks != null) {
+            accountLinks.clear();
+        }
+        if (accountLinkFxObservableList != null && !accountLinkFxObservableList.isEmpty()) {
+            getAccountLinks().addAll(accountLinkFxObservableList);
         }
     }
 
-    public ObservableList<BanInfoFX> getBans() {
+    public synchronized ObservableList<BanInfoFX> getBans() {
+        if (bans == null) {
+            bans = FXCollections.observableArrayList();
+        }
         return bans;
     }
 
-    public void setBans(ObservableList<BanInfoFX> banInfoFXObservableList) {
-        bans.clear();
-
-        if (banInfoFXObservableList != null) {
-            bans.addAll(banInfoFXObservableList);
+    public synchronized void setBans(ObservableList<BanInfoFX> banInfoFXObservableList) {
+        if (bans != null) {
+            bans.clear();
+        }
+        if (banInfoFXObservableList != null && !banInfoFXObservableList.isEmpty()) {
+            getBans().addAll(banInfoFXObservableList);
         }
     }
 
-    public ObservableList<AvatarAssignmentFX> getAvatarAssignments() {
+    public synchronized ObservableList<AvatarAssignmentFX> getAvatarAssignments() {
+        if (avatarAssignments == null) {
+            avatarAssignments = FXCollections.observableArrayList();
+        }
         return avatarAssignments;
     }
 
-    public void setAvatarAssignments(ObservableList<AvatarAssignmentFX> avatarAssignmentFXObservableList) {
-        avatarAssignments.clear();
-        if (avatarAssignmentFXObservableList != null) {
-            avatarAssignments.addAll(avatarAssignmentFXObservableList);
+    public synchronized void setAvatarAssignments(ObservableList<AvatarAssignmentFX> avatarAssignmentFXObservableList) {
+        if (avatarAssignments != null) {
+            avatarAssignments.clear();
+        }
+        if (avatarAssignmentFXObservableList != null && !avatarAssignmentFXObservableList.isEmpty()) {
+            getAvatarAssignments().addAll(avatarAssignmentFXObservableList);
         }
     }
 
     public boolean isBannedGlobally() {
-        return !bans.filtered(banInfoFX -> banInfoFX.getBanStatus() == BanStatus.BANNED && banInfoFX.getLevel() == BanLevel.GLOBAL).isEmpty();
+        return getBans().stream()
+                .anyMatch(banInfoFX -> banInfoFX.getBanStatus() == BanStatus.BANNED && banInfoFX.getLevel() == BanLevel.GLOBAL);
     }
 
     public OffsetDateTime getLastLogin() {

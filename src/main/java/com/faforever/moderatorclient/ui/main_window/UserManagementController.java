@@ -125,6 +125,8 @@ public class UserManagementController implements Controller<SplitPane> {
     public CheckBox showOpenInNppButtonCheckBox;
     @FXML
     public CheckBox redoLastUserSearchOnStartupCheckBox;
+    @FXML
+    public CheckBox checkTemporaryBansOnStartupCheckBox;
     public Label userNotesLabel;
     @FXML
     public TextField maxMatchesBeforePromptSmurfVillageLookupTextField;
@@ -397,6 +399,10 @@ public class UserManagementController implements Controller<SplitPane> {
 
             int smurfCount = bansController.loadExistingBannedUserIds(SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH).size();
             checkSmurfManagementAccountsButton.setText("Run Smurf Management: " + smurfCount);
+
+            if (checkTemporaryBansOnStartupCheckBox.isSelected()) {
+                checkTemporaryBans(true);
+            }
         });
     }
 
@@ -1344,6 +1350,7 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     private void clearUserSearchResults() {
+        waitingSmurfVillageRows.clear();
         users.clear();
         leanPlayerIds.clear();
         leanLoadsInFlight.clear();
@@ -1524,27 +1531,40 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     public void handleCheckTemporaryBans() {
+        checkTemporaryBans(false);
+    }
+
+    /** @param keepTable add to the user table instead of replacing it, so a search redone at startup stays listed */
+    private void checkTemporaryBans(boolean keepTable) {
         smurfOutputTextArea.setText("");
-        clearUserSearchResults();
+        if (!keepTable) {
+            clearUserSearchResults();
+        }
         checkTemporaryBansButton.setDisable(true);
         checkTemporaryBansButton.setText("Check Temporary Bans (awaiting data...)");
         temporaryBanProgressLabel.setText("Fetching temporary bans...");
 
         bansController.syncTempBannedUsersJson(() -> {
-            Platform.runLater(() -> {
-                int count = bansController.loadExistingBannedUserIds(bansController.PATH_TEMP_BANNED_USERS_JSON).size();
-                checkTemporaryBansButton.setText("Check Temporary Bans: " + count);
-                checkTemporaryBansButton.setDisable(false);
-                processBannedUsers(bansController.PATH_TEMP_BANNED_USERS_JSON, temporaryBanProgressLabel, "temporary ban");
-            });
+            showTemporaryBanCount();
+            processBannedUsers(bansController.PATH_TEMP_BANNED_USERS_JSON, temporaryBanProgressLabel, "temporary ban", keepTable);
+        }, () -> {
+            // The saved list may be outdated, and checking it would look like a check of the current bans.
+            showTemporaryBanCount();
+            temporaryBanProgressLabel.setText("Could not sync the temporary bans, nothing was checked. See the log.");
         });
     }
 
-    public void handleCheckSmurfManagementAccounts() {
-        processBannedUsers(SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, smurfManagementProgressLabel, "smurf management");
+    private void showTemporaryBanCount() {
+        int count = bansController.loadExistingBannedUserIds(bansController.PATH_TEMP_BANNED_USERS_JSON).size();
+        checkTemporaryBansButton.setText("Check Temporary Bans: " + count);
+        checkTemporaryBansButton.setDisable(false);
     }
 
-    private void processBannedUsers(Path filePath, Label progressLabel, String taskName) {
+    public void handleCheckSmurfManagementAccounts() {
+        processBannedUsers(SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, smurfManagementProgressLabel, "smurf management", false);
+    }
+
+    private void processBannedUsers(Path filePath, Label progressLabel, String taskName, boolean keepTable) {
         if (!smurfVillageLookup.tryBeginRun()) {
             progressLabel.setText(SMURF_LOOKUP_ALREADY_RUNNING);
             return;
@@ -1553,7 +1573,9 @@ public class UserManagementController implements Controller<SplitPane> {
             smurfOutputTextArea.setText("");
         }
         captureSmurfCheckSettings(false);
-        clearUserSearchResults();
+        if (!keepTable) {
+            clearUserSearchResults();
+        }
         resetPreviousStateSmurfVillageLookup();
         Set<String> userIds = bansController.loadExistingBannedUserIds(filePath);
 
@@ -1610,7 +1632,8 @@ public class UserManagementController implements Controller<SplitPane> {
 
             @Override
             protected void failed() {
-                Platform.runLater(() -> progressLabel.setText("Error during " + taskName + " check."));
+                log.error("Error during {} check", taskName, getException());
+                Platform.runLater(() -> progressLabel.setText("Error during " + taskName + " check, see the log."));
             }
 
             @Override
@@ -1912,6 +1935,9 @@ public class UserManagementController implements Controller<SplitPane> {
     private final Set<String> leanLoadsInFlight = new HashSet<>();
     /** Lean rows whose full fetch just failed; shown once as they are, then retried on the next selection. */
     private final Set<String> leanLoadFailed = new HashSet<>();
+    /** Smurf Village results not in the user table yet. FX thread only. */
+    private final List<PlayerFX> waitingSmurfVillageRows = new ArrayList<>();
+    private final PauseTransition smurfVillageRowsDelay = new PauseTransition(javafx.util.Duration.millis(250));
 
     void setStatusWorking() {
         statusLabelSmurfVillageLookup.setStyle("-fx-background-color: orange; -fx-text-fill: black; -fx-background-radius: 1;");
@@ -1932,11 +1958,24 @@ public class UserManagementController implements Controller<SplitPane> {
     private void addPlayerDirectlyToTable(PlayerFX player) {
         if (player == null) return;
         Platform.runLater(() -> {
-            if (users.stream().noneMatch(u -> u.getId().equals(player.getId()))) {
-                leanPlayerIds.add(player.getId());
-                users.add(player);
+            waitingSmurfVillageRows.add(player);
+            if (smurfVillageRowsDelay.getStatus() != Animation.Status.RUNNING) {
+                smurfVillageRowsDelay.setOnFinished(event -> addWaitingSmurfVillageRows());
+                smurfVillageRowsDelay.playFromStart();
             }
         });
+    }
+
+    /** Adds the waiting rows in one step, because every change of the table measures all its rows again. */
+    private void addWaitingSmurfVillageRows() {
+        Set<String> listedIds = users.stream().map(PlayerFX::getId).collect(Collectors.toSet());
+        List<PlayerFX> added = waitingSmurfVillageRows.stream().filter(player -> listedIds.add(player.getId())).toList();
+        waitingSmurfVillageRows.clear();
+        if (added.isEmpty()) {
+            return;
+        }
+        added.forEach(player -> leanPlayerIds.add(player.getId()));
+        users.addAll(added);
     }
 
     /**
@@ -2164,6 +2203,7 @@ public class UserManagementController implements Controller<SplitPane> {
 
     @FXML
     private void copyAccountsReferenceTextAndImage() {
+        addWaitingSmurfVillageRows(); // the last results may still wait for the next batch
         String referenceBody = extractForumReferenceBody();
         int rowCount = userSearchTableView.getItems().size();
         if (referenceBody == null || rowCount == 0) {

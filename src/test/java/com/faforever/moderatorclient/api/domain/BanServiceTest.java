@@ -10,15 +10,22 @@ import com.faforever.moderatorclient.api.event.RefreshTokenRevocationEvent;
 import com.faforever.moderatorclient.api.event.RefreshTokenRevocationEvent.Status;
 import com.faforever.moderatorclient.config.EnvironmentProperties;
 import com.faforever.moderatorclient.mapstruct.BanInfoMapper;
+import com.faforever.moderatorclient.ui.domain.BanInfoFX;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
 
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.IntStream;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -38,7 +45,15 @@ class BanServiceTest {
 
     @BeforeEach
     void setUp() {
-        instance = new BanService(mock(BanInfoMapper.class), fafApi, fafUser, new EnvironmentProperties(),
+        BanInfoMapper mapper = mock();
+        when(mapper.map(any(BanInfo.class))).thenAnswer(invocation -> {
+            BanInfoFX ban = new BanInfoFX();
+            ban.setId(invocation.<BanInfo>getArgument(0).getId());
+            return ban;
+        });
+        EnvironmentProperties environmentProperties = new EnvironmentProperties();
+        environmentProperties.setMaxPageSizeBans(10);
+        instance = new BanService(mapper, fafApi, fafUser, environmentProperties,
                 browserReloginService, applicationEventPublisher);
     }
 
@@ -97,6 +112,44 @@ class BanServiceTest {
 
         verify(browserReloginService, never()).relogin();
         verify(applicationEventPublisher).publishEvent(new RefreshTokenRevocationEvent("42", Status.FAILED, "HTTP 403 Forbidden"));
+    }
+
+    @Test
+    void loadsBansBeyondTheFirstFullPage() {
+        serveBans(13, 13);
+
+        assertEquals(13, instance.getLatestBans().join().size());
+        assertEquals(13, instance.getCompleteBans().join().size());
+    }
+
+    @Test
+    void incompleteBansAreShownButNotHandedToTheSync() {
+        serveBans(13, 14);
+
+        assertEquals(13, instance.getLatestBans().join().size());
+        assertThrows(CompletionException.class, () -> instance.getCompleteBans().join());
+    }
+
+    @Test
+    void uncountedBansAreShownButNotHandedToTheSync() {
+        serveBans(13, 13);
+        when(fafApi.count(any())).thenThrow(new IllegalStateException("no totals"));
+
+        assertEquals(13, instance.getLatestBans().join().size());
+        assertThrows(CompletionException.class, () -> instance.getCompleteBans().join());
+    }
+
+    private void serveBans(int served, int counted) {
+        when(fafApi.count(any())).thenReturn(OptionalLong.of(counted));
+        when(fafApi.getPage(eq(BanInfo.class), any(), anyInt(), anyInt(), anyMap())).thenAnswer(invocation -> {
+            int size = invocation.getArgument(2);
+            int first = (invocation.<Integer>getArgument(3) - 1) * size;
+            return IntStream.range(first, Math.min(first + size, served)).mapToObj(id -> {
+                BanInfo ban = new BanInfo();
+                ban.setId(String.valueOf(id));
+                return ban;
+            }).toList();
+        });
     }
 
     private static BanInfo banFor(String playerId) {

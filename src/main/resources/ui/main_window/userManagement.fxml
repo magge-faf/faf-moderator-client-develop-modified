@@ -350,6 +350,12 @@
                 <CheckBox fx:id="redoLastUserSearchOnStartupCheckBox"
                           text="Redo last user search on startup"/>
                 <Separator/>
+                <Label text="Ban Checker" style="-fx-font-weight: bold;"/>
+                <CheckBox fx:id="checkTemporaryBansOnStartupCheckBox"
+                          text="Check temporary bans on startup"/>
+                <Label wrapText="true" style="-fx-opacity: 0.75;"
+                       text="Runs Check Temporary Bans once after login with the Smurf Village Lookup Settings. With Redo last user search also on, the user table lists the results of both."/>
+                <Separator/>
                 <Label text="Smurf Village" style="-fx-font-weight: bold;"/>
                 <CheckBox fx:id="showForumAccountsReferenceButtonCheckBox"
                           text="Show Copy Forum Accounts Reference button"/>

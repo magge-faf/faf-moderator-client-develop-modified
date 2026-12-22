@@ -281,6 +281,8 @@ public class ModerationReportController implements Controller<Region> {
     private List<ReplayTimelineEntry> currentReplayTimeline = new ArrayList<>();
     private Image replayMapPreview;
     private Map<String, Color> currentReplayPlayerColors = new LinkedHashMap<>();
+    /** The player colors plus one for every other name that drew or marked something on the map. */
+    private Map<String, Color> currentReplayMapColors = Map.of();
     private Timeline replayPlaybackTimeline;
     private boolean synchronizingReplayTimelineSelection;
     private boolean selectingReplayTimelineFromUser;
@@ -288,6 +290,8 @@ public class ModerationReportController implements Controller<Region> {
     private float replayMapWidth;
     private float replayMapHeight;
     private float paintingMinX, paintingMinZ, paintingMaxX, paintingMaxZ;
+    /** Strokes on the overview as last drawn; it only grows or shrinks with the time. */
+    private long paintingOverviewStrokeCount;
     @FXML
     public TextField getModeratorEventsForReplayIdTextField;
     @FXML
@@ -445,7 +449,13 @@ public class ModerationReportController implements Controller<Region> {
             return;
         }
         // read now, so a prompt edited in Settings after the replay loaded is the one copied
-        copyWithFeedback(copyAllForAiButton, buildAllForAiText(aiChatLog, aiModeratorEvents, gamingModeratorPrompt(report)));
+        copyWithFeedback(copyAllForAiButton,
+                buildAllForAiText(report, aiChatLog, aiModeratorEvents, gamingModeratorPrompt(report)));
+    }
+
+    /** One report's copy, headed by who reported whom and the report description. */
+    static String buildAllForAiText(ModerationReportFX report, String chatLog, String moderatorEvents, String prompt) {
+        return buildAllForAiText(reportSummaryLine(report) + "\n\n" + chatLog, moderatorEvents, prompt);
     }
 
     /** True while "Copy All for AI" downloads the replays of several selected reports. */
@@ -1014,6 +1024,31 @@ public class ModerationReportController implements Controller<Region> {
         return warningTemplate;
     }
 
+    /** Set up once: handlers added per refresh would pile up and each keep that refresh's reports in memory. */
+    private void initializeMostReportedAccountsTable() {
+        showFullReportersOnHover();
+
+        mostReportedAccountsTableView.getSelectionModel().selectedItemProperty().addListener((obs, oldSelection, newSelection) -> {
+            if (newSelection != null) {
+                String fullPlayer = newSelection.getPlayer();
+                String playerNameOnly = fullPlayer.split("\\s*\\[")[0];
+                playerNameFilterTextField.setText(playerNameOnly);
+            }
+        });
+
+        // Ctrl + C copy functionality
+        mostReportedAccountsTableView.setOnKeyPressed(event -> {
+            if (event.isControlDown() && event.getCode() == KeyCode.C) {
+                Offender selectedOffender = mostReportedAccountsTableView.getSelectionModel().getSelectedItem();
+                if (selectedOffender != null) {
+                    StringSelection stringSelection = new StringSelection(selectedOffender.getPlayer());
+                    java.awt.datatransfer.Clipboard clipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
+                    clipboard.setContents(stringSelection, null);
+                }
+            }
+        });
+    }
+
     private void showInTableRepeatedOffenders(List<ModerationReportFX> reps) {
         Task<Void> task = new Task<>() {
             @Override
@@ -1083,27 +1118,6 @@ public class ModerationReportController implements Controller<Region> {
 
                 Platform.runLater(() -> {
                     mostReportedAccountsTableView.setItems(FXCollections.observableArrayList(offenders));
-                    showFullReportersOnHover();
-
-                    mostReportedAccountsTableView.getSelectionModel().selectedItemProperty().addListener((obs, oldSelection, newSelection) -> {
-                        if (newSelection != null) {
-                            String fullPlayer = newSelection.getPlayer();
-                            String playerNameOnly = fullPlayer.split("\\s*\\[")[0];
-                            playerNameFilterTextField.setText(playerNameOnly);
-                        }
-                    });
-
-                    // Ctrl + C copy functionality
-                    mostReportedAccountsTableView.setOnKeyPressed(event -> {
-                        if (event.isControlDown() && event.getCode() == KeyCode.C) {
-                            Offender selectedOffender = mostReportedAccountsTableView.getSelectionModel().getSelectedItem();
-                            if (selectedOffender != null) {
-                                StringSelection stringSelection = new StringSelection(selectedOffender.getPlayer());
-                                java.awt.datatransfer.Clipboard clipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
-                                clipboard.setContents(stringSelection, null);
-                            }
-                        }
-                    });
                 });
 
                 return null;
@@ -2174,6 +2188,7 @@ public class ModerationReportController implements Controller<Region> {
         initializeItemMapAndListeners();
         initializeReportTableView();
         initializeReportStats();
+        initializeMostReportedAccountsTable();
         initializeUserTableView();
         Text messageTextNoSelection = new Text("Please select a report to view details.");
         chatLogTextFlow.getChildren().clear();
@@ -2200,7 +2215,9 @@ public class ModerationReportController implements Controller<Region> {
             replayTimeTextField.setText(formatReplayTime(java.time.Duration.ofMillis(milliseconds)));
             java.time.Duration limit = java.time.Duration.ofMillis(milliseconds);
             renderReplayMap(visiblePaintingStrokes(limit), limit);
-            renderPaintingOverview(limit);
+            if (paintingOverviewStrokeCount(limit) != paintingOverviewStrokeCount) {
+                renderPaintingOverview(limit);
+            }
             synchronizeReplayTimeline(limit);
         });
         replayPlaybackTimeline = new Timeline(new KeyFrame(Duration.millis(100), event -> advanceReplayPlayback()));
@@ -2393,7 +2410,9 @@ public class ModerationReportController implements Controller<Region> {
         ViewHelper.buildModerationReportTableView(reportTableView, sortedItemList, this::showChatLog, userService, uiService, localPreferences);
         refreshReportTableRoleHeaderColors();
         statusChoiceBox.getSelectionModel().selectedItemProperty().addListener(observable -> renewFilter());
-        playerNameFilterTextField.textProperty().addListener(observable -> renewFilter());
+        PauseTransition typingPause = new PauseTransition(Duration.millis(200));
+        typingPause.setOnFinished(event -> renewFilter());
+        playerNameFilterTextField.textProperty().addListener(observable -> typingPause.playFromStart());
     }
 
     private void refreshReportTableRoleHeaderColors() {
@@ -2440,10 +2459,11 @@ public class ModerationReportController implements Controller<Region> {
     private void renewFilter() {
         Platform.runLater(() -> {
             log.debug("Updating filtered item list in UI thread...");
+            // Read the inputs once here: the predicate runs for every loaded report.
+            String filterText = playerNameFilterTextField.getText().toLowerCase();
+            Optional<String> reportIdFilter = extractReportId(filterText);
+            ChooseableStatus selectedItem = statusChoiceBox.getSelectionModel().getSelectedItem();
             filteredItemList.setPredicate(moderationReportFx -> {
-                String filterText = playerNameFilterTextField.getText().toLowerCase();
-                Optional<String> reportIdFilter = extractReportId(filterText);
-
                 if (reportIdFilter.isPresent()) {
                     if (!moderationReportFx.getId().toLowerCase().contains(reportIdFilter.get())) {
                         return false;
@@ -2457,7 +2477,6 @@ public class ModerationReportController implements Controller<Region> {
                     }
                 }
 
-                ChooseableStatus selectedItem = statusChoiceBox.getSelectionModel().getSelectedItem();
                 if (selectedItem == ChooseableStatus.AWAITING_PROCESSING) {
                     ModerationReportStatus status = moderationReportFx.getReportStatus();
                     return status == ModerationReportStatus.AWAITING || status == ModerationReportStatus.PROCESSING;
@@ -2469,10 +2488,11 @@ public class ModerationReportController implements Controller<Region> {
         });
     }
 
+    private static final Pattern REPORT_ID_FILTER_PATTERN = Pattern.compile("rid(\\w+)");
+
     private Optional<String> extractReportId(String filterText) {
         // Extract report ID from a text if it starts with "rid" for searching
-        Pattern pattern = Pattern.compile("rid(\\w+)");
-        Matcher matcher = pattern.matcher(filterText);
+        Matcher matcher = REPORT_ID_FILTER_PATTERN.matcher(filterText);
         if (matcher.find()) {
             return Optional.of(matcher.group(1));
         }
@@ -2488,6 +2508,12 @@ public class ModerationReportController implements Controller<Region> {
     private static final int ALL_REPORTS_PAGE_SIZE = 1_000;
     /** Kept low on purpose: the API server is shared with every player. */
     private static final int ALL_REPORTS_PARALLEL_REQUESTS = 6;
+    /** After this long a refresh loads everything again, to also notice deleted reports and changed player data. */
+    private static final java.time.Duration FULL_REPORT_LOAD_INTERVAL = java.time.Duration.ofMinutes(30);
+    /** When all reports were last loaded completely. FX thread only. */
+    private Instant lastFullReportLoad;
+    /** From when on the next refresh asks for changes, by the server's clock. FX thread only. */
+    private Instant reportChangesNeededSince;
 
     public void onRefreshInitialReports() {
         synchronized (reportLock) {
@@ -2498,10 +2524,68 @@ public class ModerationReportController implements Controller<Region> {
             isFetchingReport = true;
         }
 
-        int initialPageSize = Integer.parseInt(localPreferences.getTabReports().getInitialReportsLoadingTextField());
-
         activeApiRequests.incrementAndGet();
         long refresh = ++reportRefreshGeneration;
+        boolean fullLoadIsRecent = lastFullReportLoad != null
+                && java.time.Duration.between(lastFullReportLoad, Instant.now()).compareTo(FULL_REPORT_LOAD_INTERVAL) < 0;
+        if (fullLoadIsRecent && reportChangesNeededSince != null) {
+            loadChangedReports(refresh, reportChangesNeededSince);
+        } else {
+            loadAllReports(refresh);
+        }
+    }
+
+    /** Fetches only what changed since the last load. If that fails, everything is loaded instead. */
+    private void loadChangedReports(long refresh, Instant since) {
+        setReportStatsTitle("Stats (loading changes…)");
+        moderationReportService.getReportsChangedSince(since, ALL_REPORTS_PAGE_SIZE)
+                // one after the other: every request clears the cache the mappers share
+                .thenCompose(changedReports -> banService.getBansChangedSince(since).thenAcceptAsync(changedBans -> {
+                    List<ModerationReportFX> reports = ReportListUpdate.merge(cachedReports, changedReports);
+                    ReportListUpdate.applyBans(reports, changedBans);
+                    ReportListUpdate.changesNeededSince(changedReports).ifPresent(next -> reportChangesNeededSince = next);
+                    showAllReports(reports);
+                    // ban colors are only painted when a cell gets a new value
+                    reportTableView.refresh();
+                }, Platform::runLater))
+                .whenComplete((result, throwable) -> {
+                    if (throwable == null) {
+                        finishReportRequest();
+                    } else {
+                        log.warn("Loading the changed reports failed, loading all reports instead", throwable);
+                        Platform.runLater(() -> loadAllReports(refresh));
+                    }
+                });
+    }
+
+    /** Shows the complete list in the table and everything derived from it, keeping the selected report. */
+    private void showAllReports(List<ModerationReportFX> allReports) {
+        ModerationReportFX previousSelection = reportTableView.getSelectionModel().getSelectedItem();
+        String previousSelectionId = previousSelection != null ? previousSelection.getId() : null;
+
+        itemList.clear();
+        itemList.addAll(allReports);
+
+        cachedReports.setAll(allReports);
+        processStatisticsModerator(allReports);
+        showInTableRepeatedOffenders(allReports);
+        totalReportsLoaded.set(allReports.size());
+        setReportStatsTitle("Stats (all loaded)");
+        log.debug("All reports loaded. Total count: {}", allReports.size());
+
+        if (previousSelectionId != null) {
+            allReports.stream()
+                    .filter(r -> previousSelectionId.equals(r.getId()))
+                    .findFirst()
+                    .ifPresent(r -> Platform.runLater(() -> {
+                        reportTableView.getSelectionModel().select(r);
+                        reportTableView.scrollTo(r);
+                    }));
+        }
+    }
+
+    private void loadAllReports(long refresh) {
+        int initialPageSize = Integer.parseInt(localPreferences.getTabReports().getInitialReportsLoadingTextField());
         setReportStatsTitle("Stats (loading…)");
 
         // Step 1: Load initial reports quickly
@@ -2523,28 +2607,9 @@ public class ModerationReportController implements Controller<Region> {
                         if (refresh != reportRefreshGeneration) {
                             return;
                         }
-                        ModerationReportFX previousSelection = reportTableView.getSelectionModel().getSelectedItem();
-                        String previousSelectionId = previousSelection != null ? previousSelection.getId() : null;
-
-                        itemList.clear();
-                        itemList.addAll(allReports);
-
-                        cachedReports.setAll(allReports);
-                        processStatisticsModerator(allReports);
-                        showInTableRepeatedOffenders(allReports);
-                        totalReportsLoaded.set(allReports.size());
-                        setReportStatsTitle("Stats (all loaded)");
-                        log.debug("All reports loaded. Total count: {}", allReports.size());
-
-                        if (previousSelectionId != null) {
-                            allReports.stream()
-                                    .filter(r -> previousSelectionId.equals(r.getId()))
-                                    .findFirst()
-                                    .ifPresent(r -> Platform.runLater(() -> {
-                                        reportTableView.getSelectionModel().select(r);
-                                        reportTableView.scrollTo(r);
-                                    }));
-                        }
+                        lastFullReportLoad = Instant.now();
+                        reportChangesNeededSince = ReportListUpdate.changesNeededSince(allReports).orElse(null);
+                        showAllReports(allReports);
                     }))
                     .exceptionally(throwable -> {
                         log.error("Error loading all reports", throwable);
@@ -2872,6 +2937,11 @@ public class ModerationReportController implements Controller<Region> {
     private record FormattedModeratorEvent(long timeMillis, String source, String message) {
     }
 
+    private static final Pattern SELF_DESTRUCTED_PATTERN = Pattern.compile("Self-destructed (\\d+) units");
+    private static final Pattern FOCUS_ARMY_CON_EXECUTE_PATTERN =
+            Pattern.compile("focus army from (\\d+) to (\\d+) via ConExecute");
+    private static final Pattern FOCUS_ARMY_PATTERN = Pattern.compile("focus army from (\\d+) to (\\d+)");
+
     /** The replay's moderator events with the Reports-settings filters applied and army numbers named. */
     private List<FormattedModeratorEvent> formatModeratorEvents(List<ModeratorEvent> moderatorEvents,
                                                                  Map<Integer, PlayerInfo> playerInfoMap) {
@@ -2915,8 +2985,7 @@ public class ModerationReportController implements Controller<Region> {
                         if (!selfDestructionFilter) {
                             filterOut = true;
                         } else {
-                            Pattern pattern = Pattern.compile("Self-destructed (\\d+) units");
-                            Matcher matcher = pattern.matcher(message);
+                            Matcher matcher = SELF_DESTRUCTED_PATTERN.matcher(message);
                             if (matcher.find()) {
                                 int unitsDestroyed = Integer.parseInt(matcher.group(1));
                                 if (unitsDestroyed < thresholdToShowSelfDestructionUnitsEvent) {
@@ -2935,8 +3004,7 @@ public class ModerationReportController implements Controller<Region> {
                     String formattedMessage = event.message();
                     if (formattedMessage.contains("focus army from")) {
                         if (formattedMessage.contains("via ConExecute")) {
-                            Pattern pattern = Pattern.compile("focus army from (\\d+) to (\\d+) via ConExecute");
-                            Matcher matcher = pattern.matcher(formattedMessage);
+                            Matcher matcher = FOCUS_ARMY_CON_EXECUTE_PATTERN.matcher(formattedMessage);
                             if (matcher.find()) {
                                 int fromArmy = Integer.parseInt(matcher.group(1));
                                 int toArmy = Integer.parseInt(matcher.group(2));
@@ -2951,8 +3019,7 @@ public class ModerationReportController implements Controller<Region> {
                                 );
                             }
                         } else {
-                            Pattern pattern = Pattern.compile("focus army from (\\d+) to (\\d+)");
-                            Matcher matcher = pattern.matcher(formattedMessage);
+                            Matcher matcher = FOCUS_ARMY_PATTERN.matcher(formattedMessage);
                             if (matcher.find()) {
                                 int fromArmy = Integer.parseInt(matcher.group(1));
                                 int toArmy = Integer.parseInt(matcher.group(2));
@@ -3015,6 +3082,95 @@ public class ModerationReportController implements Controller<Region> {
             return currentName;
         }
         return replayNamesByUserId.getOrDefault(player.getId(), currentName);
+    }
+
+    private static final String NOT_IN_TEAMS = "does not exist in any of the team names.";
+    private static final String RENAMED_SINCE_GAME = "[i] Renamed since this game:";
+    private static final long PREVIOUS_NAMES_TIMEOUT_SECONDS = 5;
+
+    /** Loaded again when the login differs, because a rename adds a previous name. */
+    private record PreviousNames(String login, List<String> names) {
+    }
+
+    private final Map<String, PreviousNames> previousNamesByUserId = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Tells which name the account had in the replay, when it was another one than now. */
+    static Optional<String> renamedInfo(String role, PlayerFX player, Map<String, String> replayNamesByUserId) {
+        String login = String.valueOf(player.getLogin());
+        String replayName = replayNameOf(player, replayNamesByUserId, login);
+        return replayName.equalsIgnoreCase(login) ? Optional.empty()
+                : Optional.of(String.format("%s %s '%s' played as '%s' (same account id).",
+                        RENAMED_SINCE_GAME, role, login, replayName));
+    }
+
+    /**
+     * What to know about the reporter's name in this game; empty when they played under their current name.
+     * The account id decides. Only without a player of that id are names compared, and then never with
+     * a name that belongs to another known account, since a given up name can be taken by someone else.
+     *
+     * @param previousNames asked only when needed; empty when the names could not be loaded
+     */
+    static Optional<String> reporterNameInfo(PlayerFX reporter, Map<String, String> replayNamesByUserId,
+                                             Set<String> teamNames, Set<String> chatNames,
+                                             java.util.function.Supplier<Optional<List<String>>> previousNames) {
+        String login = String.valueOf(reporter.getLogin());
+        if (reporter.getId() != null && replayNamesByUserId.containsKey(reporter.getId())) {
+            return renamedInfo("Reporter", reporter, replayNamesByUserId);
+        }
+        if (teamNames.contains(login)) {
+            return Optional.empty();
+        }
+
+        String warning = String.format("[!] Reporter '%s' %s ", login, NOT_IN_TEAMS);
+        if (chatNames.contains(login)) {
+            return Optional.of(warning + "The name wrote in chat, probably as an observer.");
+        }
+        Optional<List<String>> loadedNames = previousNames.get();
+        if (loadedNames.isEmpty()) {
+            return Optional.of(warning + "Previous names could not be checked.");
+        }
+        List<String> names = loadedNames.get().stream().filter(name -> !name.equalsIgnoreCase(login)).toList();
+        if (names.isEmpty()) {
+            return Optional.of(warning + "No previous names on record.");
+        }
+
+        Set<String> unidentifiedNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        unidentifiedNames.addAll(teamNames);
+        unidentifiedNames.addAll(chatNames);
+        replayNamesByUserId.values().forEach(unidentifiedNames::remove);
+        return Optional.of(warning + names.stream()
+                .filter(unidentifiedNames::contains)
+                .findFirst()
+                .map(name -> "Their previous name '" + name + "' is in this game"
+                        + (teamNames.stream().anyMatch(name::equalsIgnoreCase) ? "." : "'s chat, probably as an observer."))
+                .orElseGet(() -> "Previous names: " + String.join(", ", names)
+                        + " - none used by this account in this game."));
+    }
+
+    /** Empty when loading fails or takes too long: the chat log must not wait for the API request budget. */
+    private Optional<List<String>> previousNamesOf(PlayerFX player) {
+        String userId = player.getId();
+        if (userId == null) {
+            return Optional.empty();
+        }
+        String login = String.valueOf(player.getLogin());
+        PreviousNames cached = previousNamesByUserId.get(userId);
+        if (cached != null && cached.login().equals(login)) {
+            return Optional.of(cached.names());
+        }
+        try {
+            return Optional.of(CompletableFuture.supplyAsync(() -> {
+                List<String> names = userService.findPreviousNames(userId);
+                previousNamesByUserId.put(userId, new PreviousNames(login, names));
+                return names;
+            }, BACKGROUND_EXECUTOR).get(PREVIOUS_NAMES_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Optional.empty();
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            log.warn("Could not load previous names of player {}", userId, e);
+            return Optional.empty();
+        }
     }
 
     /** Adds the old name to the player's button when they played this game under another name. */
@@ -3148,9 +3304,10 @@ public class ModerationReportController implements Controller<Region> {
                 String replayReporterName = replayNameOf(report.getReporter(), replayNamesByUserId, reporterName);
 
                 List<ModeratorEvent> moderatorEvents = replayDataParser.getModeratorEvents();
+                Map<java.time.Duration, List<ModeratorEvent>> textMarkerEvents = textMarkerEventsByTime(moderatorEvents);
                 // chat joins the in-game event list, so the player filter there shows what a player said too
                 List<ReplayPausePointService.TimelineEvent> chatEvents = replayDataParser.getChatMessages().stream()
-                        .filter(message -> !isDuplicateTextMarkerChatMessage(message, moderatorEvents))
+                        .filter(message -> !isDuplicateTextMarkerChatMessage(message, textMarkerEvents))
                         .filter(message -> message.getTime() != null && message.getTime().toMillis() >= 0)
                         .map(message -> new ReplayPausePointService.TimelineEvent(
                                 (int) (message.getTime().toMillis() / 1000), message.getSender(),
@@ -3207,6 +3364,8 @@ public class ModerationReportController implements Controller<Region> {
                     renderReplayDetailEntries(replayDetailEntries);
                     stopReplayPlayback();
                     currentReplayPlayerColors = extractReplayPlayerColors(replayDataParser);
+                    currentReplayMapColors = replayMapColors(currentReplayPlayerColors, currentPaintingStrokes,
+                            currentReplayMapMarkers);
                     currentReplayPlayerFactions = extractReplayPlayerFactions(replayDataParser, replayTimelineData);
                     replayMapPreview = mapPreview.image();
                     replayMapWidth = mapPreview.width();
@@ -3282,7 +3441,8 @@ public class ModerationReportController implements Controller<Region> {
 
     List<String> keywordsPointOfInterestReplay = List.of(
             "Desynced Replay at Game Time:",
-            "does not exist in any of the team names.",
+            NOT_IN_TEAMS,
+            RENAMED_SINCE_GAME,
             "Non-Default Common Army:",
             "Cheats Enabled:"
     );
@@ -3630,7 +3790,7 @@ public class ModerationReportController implements Controller<Region> {
         }
     }
 
-    static String formatGameAge(OffsetDateTime playedAt, OffsetDateTime now) {
+    public static String formatGameAge(OffsetDateTime playedAt, OffsetDateTime now) {
         if (playedAt == null) {
             return "time unavailable";
         }
@@ -3787,8 +3947,9 @@ public class ModerationReportController implements Controller<Region> {
                     event.playerNameFromCommandSource() == null ? "Unknown" : event.playerNameFromCommandSource(),
                     event.message(), null));
         }
+        Map<java.time.Duration, List<ModeratorEvent>> textMarkerEvents = textMarkerEventsByTime(parser.getModeratorEvents());
         for (ChatMessage message : parser.getChatMessages()) {
-            if (isDuplicateTextMarkerChatMessage(message, parser.getModeratorEvents())) {
+            if (isDuplicateTextMarkerChatMessage(message, textMarkerEvents)) {
                 continue;
             }
             if (!localPreferences.getTabReports().isShowNotifyChatMessages()
@@ -3925,10 +4086,16 @@ public class ModerationReportController implements Controller<Region> {
                 || normalized.contains("xsl0001") || normalized.contains("xnl0001");
     }
 
-    private static boolean isDuplicateTextMarkerChatMessage(ChatMessage chatMessage, List<ModeratorEvent> moderatorEvents) {
+    /** The events that placed a text marker, by game time, for {@link #isDuplicateTextMarkerChatMessage}. */
+    static Map<java.time.Duration, List<ModeratorEvent>> textMarkerEventsByTime(List<ModeratorEvent> moderatorEvents) {
         return moderatorEvents.stream()
                 .filter(event -> event.message() != null && event.message().contains("Created a marker with the text"))
-                .filter(event -> event.time().equals(chatMessage.getTime()))
+                .collect(Collectors.groupingBy(ModeratorEvent::time));
+    }
+
+    static boolean isDuplicateTextMarkerChatMessage(ChatMessage chatMessage,
+                                                    Map<java.time.Duration, List<ModeratorEvent>> textMarkerEventsByTime) {
+        return textMarkerEventsByTime.getOrDefault(chatMessage.getTime(), List.of()).stream()
                 .anyMatch(event -> event.playerNameFromCommandSource() == null
                         || chatMessage.getSender() == null
                         || event.playerNameFromCommandSource().equalsIgnoreCase(chatMessage.getSender()));
@@ -4391,6 +4558,18 @@ public class ModerationReportController implements Controller<Region> {
         return table.getFloat(String.valueOf(index));
     }
 
+    /** One color per name, from all strokes and markers, so colors stay stable while the time changes. */
+    private static Map<String, Color> replayMapColors(Map<String, Color> playerColors,
+                                                      List<PaintingBrushStroke> strokes,
+                                                      List<ReplayMapMarker> markers) {
+        Map<String, Color> colors = new LinkedHashMap<>(playerColors);
+        Stream.concat(strokes.stream().map(PaintingBrushStroke::playerName),
+                        markers.stream().map(ReplayMapMarker::playerName))
+                .forEach(player -> colors.computeIfAbsent(player,
+                        ignored -> PAINTING_PLAYER_COLORS[colors.size() % PAINTING_PLAYER_COLORS.length]));
+        return colors;
+    }
+
     private void renderReplayMap(List<PaintingBrushStroke> strokes, java.time.Duration limit) {
         GraphicsContext gc = paintingCanvas.getGraphicsContext2D();
         double w = paintingCanvas.getWidth();
@@ -4429,17 +4608,6 @@ public class ModerationReportController implements Controller<Region> {
             return;
         }
 
-        // Assign one color per player using all strokes for a stable legend
-        Map<String, Color> playerColors = new LinkedHashMap<>(currentReplayPlayerColors);
-        for (PaintingBrushStroke s : currentPaintingStrokes) {
-            playerColors.computeIfAbsent(s.playerName(),
-                    name -> PAINTING_PLAYER_COLORS[playerColors.size() % PAINTING_PLAYER_COLORS.length]);
-        }
-        for (ReplayMapMarker marker : currentReplayMapMarkers) {
-            playerColors.computeIfAbsent(marker.playerName(),
-                    name -> PAINTING_PLAYER_COLORS[playerColors.size() % PAINTING_PLAYER_COLORS.length]);
-        }
-
         // Draw the visible (filtered) strokes
         gc.setLineWidth(2.0);
         gc.setLineCap(StrokeLineCap.ROUND);
@@ -4447,7 +4615,7 @@ public class ModerationReportController implements Controller<Region> {
         for (PaintingBrushStroke stroke : strokes) {
             List<float[]> pts = stroke.points();
             if (pts.isEmpty()) continue;
-            Color c = playerColors.getOrDefault(stroke.playerName(), Color.WHITE);
+            Color c = currentReplayMapColors.getOrDefault(stroke.playerName(), Color.WHITE);
             if (pts.size() == 1) {
                 gc.setFill(c);
                 double cx = padding + (pts.get(0)[0] - paintingMinX) * scale;
@@ -4466,15 +4634,16 @@ public class ModerationReportController implements Controller<Region> {
             gc.stroke();
         }
 
+        long markerFadeMillis = replayMarkerFadeMillis();
         for (ReplayMapMarker marker : currentReplayMapMarkers) {
             boolean visible = marker.type() == ReplayMapMarkerType.START_POSITION
-                    || Math.abs(marker.time().minus(limit).toMillis()) <= replayMarkerFadeMillis();
+                    || Math.abs(marker.time().minus(limit).toMillis()) <= markerFadeMillis;
             if (!visible) continue;
             double x = padding + (marker.x() - paintingMinX) * scale;
             double y = padding + (marker.z() - paintingMinZ) * scale;
             if (marker.type() == ReplayMapMarkerType.START_POSITION) {
                 drawStartPositionBadge(gc, x, y, marker.playerName(),
-                        playerColors.getOrDefault(marker.playerName(), Color.WHITE));
+                        currentReplayMapColors.getOrDefault(marker.playerName(), Color.WHITE));
             } else {
                 Color markerColor = marker.type() == ReplayMapMarkerType.PING ? Color.GOLD : Color.ORANGERED;
                 gc.setStroke(markerColor);
@@ -4489,7 +4658,12 @@ public class ModerationReportController implements Controller<Region> {
         }
     }
 
+    private long paintingOverviewStrokeCount(java.time.Duration limit) {
+        return currentPaintingStrokes.stream().filter(stroke -> stroke.time().compareTo(limit) <= 0).count();
+    }
+
     private void renderPaintingOverview(java.time.Duration limit) {
+        paintingOverviewStrokeCount = paintingOverviewStrokeCount(limit);
         GraphicsContext gc = paintingOverviewCanvas.getGraphicsContext2D();
         double width = paintingOverviewCanvas.getWidth();
         double height = paintingOverviewCanvas.getHeight();
@@ -4510,11 +4684,6 @@ public class ModerationReportController implements Controller<Region> {
 
         float range = Math.max(Math.max(paintingMaxX - paintingMinX, paintingMaxZ - paintingMinZ), 1f);
         double scale = (Math.min(width, height) - 2 * padding) / range;
-        Map<String, Color> playerColors = new LinkedHashMap<>(currentReplayPlayerColors);
-        for (PaintingBrushStroke stroke : currentPaintingStrokes) {
-            playerColors.computeIfAbsent(stroke.playerName(),
-                    name -> PAINTING_PLAYER_COLORS[playerColors.size() % PAINTING_PLAYER_COLORS.length]);
-        }
 
         gc.setLineWidth(2);
         gc.setLineCap(StrokeLineCap.ROUND);
@@ -4527,7 +4696,7 @@ public class ModerationReportController implements Controller<Region> {
             if (points.isEmpty()) {
                 continue;
             }
-            Color color = playerColors.getOrDefault(stroke.playerName(), Color.WHITE);
+            Color color = currentReplayMapColors.getOrDefault(stroke.playerName(), Color.WHITE);
             double startX = padding + (points.getFirst()[0] - paintingMinX) * scale;
             double startY = padding + (points.getFirst()[1] - paintingMinZ) * scale;
             if (points.size() == 1) {
@@ -4552,6 +4721,7 @@ public class ModerationReportController implements Controller<Region> {
         currentReplayMapMarkers = List.of();
         currentReplayTimeline = List.of();
         currentReplayPlayerColors = Map.of();
+        currentReplayMapColors = Map.of();
         currentReplayPlayerFactions = Map.of();
         replayMapPreview = null;
         replayMapWidth = 0;
@@ -4786,8 +4956,9 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     private String generateChatLog(ReplayDataParser replayDataParser) {
+        Map<java.time.Duration, List<ModeratorEvent>> textMarkerEvents = textMarkerEventsByTime(replayDataParser.getModeratorEvents());
         return replayDataParser.getChatMessages().stream()
-                .filter(message -> !isDuplicateTextMarkerChatMessage(message, replayDataParser.getModeratorEvents()))
+                .filter(message -> !isDuplicateTextMarkerChatMessage(message, textMarkerEvents))
                 .map(this::formatChatMessage)
                 .collect(Collectors.joining("\n"));
     }
@@ -4939,20 +5110,22 @@ public class ModerationReportController implements Controller<Region> {
             report.append("[!] Non-Default Common Army: ").append(commonArmy).append("\n");
         }
 
-        if (moderationReport.getReporter() != null) {
-            String reporterLoginName = String.valueOf(moderationReport.getReporter().getLogin());
-            boolean reporterParticipated = false;
-            for (Map.Entry<String, List<String>> entry : metadata.getTeams().entrySet()) {
-                List<String> playerNames = entry.getValue();
-                if (playerNames.contains(reporterLoginName)) {
-                    reporterParticipated = true;
-                    break;
-                }
-            }
-
-            if (!reporterParticipated) {
-                report.append(String.format("[!] Reporter '%s' does not exist in any of the team names.\n", reporterLoginName));
-            }
+        Map<String, String> replayNamesByUserId = replayNamesByOwnerId(armies);
+        PlayerFX reporter = moderationReport.getReporter();
+        if (reporter != null) {
+            Set<String> teamNames = metadata.getTeams().values().stream()
+                    .flatMap(List::stream)
+                    .collect(Collectors.toSet());
+            Set<String> chatNames = replayDataParser.getChatMessages().stream()
+                    .map(ChatMessage::getSender)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet());
+            reporterNameInfo(reporter, replayNamesByUserId, teamNames, chatNames, () -> previousNamesOf(reporter))
+                    .ifPresent(line -> report.append(line).append("\n"));
+        }
+        for (PlayerFX offender : moderationReport.getReportedUsers()) {
+            renamedInfo("Offender", offender, replayNamesByUserId)
+                    .ifPresent(line -> report.append(line).append("\n"));
         }
 
         report.append("\nHost: ").append(metadata.getHost()).append("\n")
@@ -5002,15 +5175,16 @@ public class ModerationReportController implements Controller<Region> {
         return filteredChatLog.toString();
     }
 
+    private static final Pattern NOTIFY_CHAT_MESSAGE_PATTERN = Pattern.compile(
+            "(?i)(?:can you )?give me (?:some )?(?:mass|energy)|give me one engineer|"
+                    + "(?:→|to) notify:|(?:→|to) allies: sent (?:mass|energy)|sent (?:mass|energy) [0-9]|"
+                    + "starting tech [123].*(?:upgrade|cancelled)|t[123] done!");
+
     private static boolean isNotifyChatMessage(String message) {
         if (message == null) {
             return false;
         }
-        return Pattern.compile("(?i)(?:can you )?give me (?:some )?(?:mass|energy)|give me one engineer|"
-                        + "(?:→|to) notify:|(?:→|to) allies: sent (?:mass|energy)|sent (?:mass|energy) [0-9]|"
-                        + "starting tech [123].*(?:upgrade|cancelled)|t[123] done!")
-                .matcher(message)
-                .find();
+        return NOTIFY_CHAT_MESSAGE_PATTERN.matcher(message).find();
     }
 
     public void onCreateReportForumReporterButton() throws IOException {

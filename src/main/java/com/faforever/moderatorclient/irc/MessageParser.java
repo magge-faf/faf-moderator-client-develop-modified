@@ -12,6 +12,7 @@ import org.kitteh.irc.client.library.event.user.UserNickChangeEvent;
 import org.kitteh.irc.client.library.event.user.UserQuitEvent;
 
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
@@ -99,25 +100,31 @@ final class MessageParser {
         return event.getTag("time", Time.class).map(Time::getTime).orElse(Instant.now());
     }
 
-    Optional<WhoUser> parseWhoUser(ClientReceiveNumericEvent event) {
-        if (event.getNumeric() != 352 && event.getNumeric() != 354) {
-            return Optional.empty();
-        }
-
+    /** One line of the NAMES reply, which the server sends after a join. Prefixes and hosts are left out. */
+    Optional<ChannelNames> parseNames(ClientReceiveNumericEvent event) {
         List<String> parameters = event.getParameters();
-        int minimumParameters = event.getNumeric() == 352 ? 8 : 9;
-        if (parameters.size() < minimumParameters) {
+        if (event.getNumeric() != 353 || parameters.size() < 4) {
             return Optional.empty();
         }
 
-        return Optional.of(new WhoUser(
-                IrcConfiguration.normalizeChannel(parameters.get(1)),
-                parameters.get(5)
-        ));
+        List<String> nicks = Arrays.stream(parameters.get(3).split(" "))
+                .map(MessageParser::nickOfNamesEntry)
+                .filter(nick -> !nick.isBlank())
+                .toList();
+        return Optional.of(new ChannelNames(IrcConfiguration.normalizeChannel(parameters.get(2)), nicks));
     }
 
-    Optional<String> parseWhoComplete(ClientReceiveNumericEvent event) {
-        if (event.getNumeric() != 315) {
+    private static String nickOfNamesEntry(String entry) {
+        int start = 0;
+        while (start < entry.length() && "@&~%+".indexOf(entry.charAt(start)) >= 0) {
+            start++;
+        }
+        int host = entry.indexOf('!', start);
+        return host < 0 ? entry.substring(start) : entry.substring(start, host);
+    }
+
+    Optional<String> parseNamesComplete(ClientReceiveNumericEvent event) {
+        if (event.getNumeric() != 366) {
             return Optional.empty();
         }
 
@@ -127,6 +134,28 @@ final class MessageParser {
         }
 
         return Optional.of(IrcConfiguration.normalizeChannel(parameters.get(1)));
+    }
+
+    /**
+     * One user of the reply to {@link ConnectionManager#requestPresence}. The server marks accounts without a
+     * connection as away (G) and the others as here (H).
+     */
+    Optional<Presence> parsePresence(ClientReceiveNumericEvent event) {
+        List<String> parameters = event.getParameters();
+        if (event.getNumeric() == 354 && parameters.size() >= 4 && ConnectionManager.WHO_TOKEN.equals(parameters.get(1))) {
+            return Optional.of(new Presence(parameters.get(2), !parameters.get(3).startsWith("G")));
+        }
+        if (event.getNumeric() == 352 && parameters.size() >= 7) {
+            return Optional.of(new Presence(parameters.get(5), !parameters.get(6).startsWith("G")));
+        }
+        return Optional.empty();
+    }
+
+    Optional<String> parsePresenceComplete(ClientReceiveNumericEvent event) {
+        if (event.getNumeric() != 315 || event.getParameters().size() < 2) {
+            return Optional.empty();
+        }
+        return Optional.of(IrcConfiguration.normalizeChannel(event.getParameters().get(1)));
     }
 
     Optional<JoinFailure> parseJoinFailure(ClientReceiveNumericEvent event) {
@@ -148,6 +177,9 @@ final class MessageParser {
     record JoinFailure(String channel, String message, int numeric) {
     }
 
-    record WhoUser(String channel, String nick) {
+    record Presence(String nick, boolean online) {
+    }
+
+    record ChannelNames(String channel, List<String> nicks) {
     }
 }

@@ -23,6 +23,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONArray;
@@ -71,6 +72,7 @@ public class EditModerationReportController implements Controller<Pane> {
 			report.setReportStatus(statusChoiceBox.getSelectionModel().getSelectedItem());
 			report.setModeratorPrivateNote(privateNoteTextArea.getText());
 			report.setModeratorNotice(publicNoteTextArea.getText());
+			report.setUpdateTime(OffsetDateTime.now()); // the next refresh brings the server's own time
 		}
 		localPreferences.getTabEditModerationReport().setApplyTemplateAndAutoSaveCheckBox(
 				applyTemplateAndAutoSaveCheckBox.isSelected());

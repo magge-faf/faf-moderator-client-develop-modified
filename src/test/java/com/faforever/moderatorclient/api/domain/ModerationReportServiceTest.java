@@ -16,6 +16,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.util.ReflectionUtils;
 import org.springframework.web.client.HttpClientErrorException;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -106,6 +107,17 @@ class ModerationReportServiceTest {
         assertTrue(lastRoute.get().contains("sort=id"), lastRoute.get());
         instance.getPageOfReports(1, PAGE_SIZE).join();
         assertTrue(lastRoute.get().contains("sort=-id"), lastRoute.get());
+    }
+
+    @Test
+    void loadsEveryPageOfTheChangedReportsOnly() {
+        servePages(page -> reports(25, page));
+
+        List<ModerationReportFX> changed = instance.getReportsChangedSince(Instant.parse("2026-12-20T10:00:00Z"), PAGE_SIZE).join();
+
+        assertEquals(25, changed.size());
+        assertEquals(3, requests.get());
+        assertTrue(lastRoute.get().contains("updateTime") && lastRoute.get().contains("2026-12-20T10:00:00Z"), lastRoute.get());
     }
 
     @Test

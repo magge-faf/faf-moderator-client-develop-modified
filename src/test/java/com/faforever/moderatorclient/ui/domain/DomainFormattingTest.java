@@ -1,6 +1,10 @@
 package com.faforever.moderatorclient.ui.domain;
 
+import com.faforever.commons.api.dto.BanDurationType;
 import com.faforever.commons.api.dto.BanLevel;
+import com.faforever.commons.api.dto.BanStatus;
+import javafx.beans.property.SimpleStringProperty;
+import javafx.beans.property.StringProperty;
 import org.junit.jupiter.api.Test;
 
 import java.time.OffsetDateTime;
@@ -35,6 +39,39 @@ class DomainFormattingTest {
         player.setLogin("Calypso");
 
         assertThat(player.getRepresentation(), is("Calypso [id 12]"));
+    }
+
+    @Test
+    void boundPlayerRepresentationFollowsLaterChanges() {
+        PlayerFX player = new PlayerFX();
+        player.setLogin("Blackheart");
+        player.setId("12");
+        StringProperty shown = new SimpleStringProperty();
+        shown.bind(player.representationProperty());
+
+        player.setLogin("Calypso");
+
+        assertThat(shown.get(), is("Calypso [id 12]"));
+        assertThat(player.getRepresentation(), is(shown.get()));
+    }
+
+    @Test
+    void banStatusAndDurationFollowExpiryAndRevocation() {
+        BanInfoFX ban = new BanInfoFX();
+        assertThat(ban.banStatusProperty().get(), is(BanStatus.BANNED));
+        assertThat(ban.durationProperty().get(), is(BanDurationType.PERMANENT));
+
+        ban.setExpiresAt(OffsetDateTime.now().minusDays(1));
+
+        assertThat(ban.banStatusProperty().get(), is(BanStatus.EXPIRED));
+        assertThat(ban.getBanStatus(), is(BanStatus.EXPIRED));
+        assertThat(ban.durationProperty().get(), is(BanDurationType.TEMPORARY));
+        assertThat(ban.getDuration(), is(BanDurationType.TEMPORARY));
+
+        ban.setRevokeTime(OffsetDateTime.now().minusHours(1));
+
+        assertThat(ban.banStatusProperty().get(), is(BanStatus.DISABLED));
+        assertThat(ban.getBanStatus(), is(BanStatus.DISABLED));
     }
 
     @Test

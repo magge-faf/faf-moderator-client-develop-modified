@@ -22,7 +22,9 @@ import com.faforever.moderatorclient.ui.Controller;
 import com.faforever.moderatorclient.ui.IrcMentionNotificationService;
 import com.faforever.moderatorclient.ui.StageHolder;
 import com.faforever.moderatorclient.ui.domain.PlayerFX;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
+import javafx.beans.value.ObservableValue;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.fxml.FXML;
@@ -39,6 +41,7 @@ import javafx.scene.control.SplitPane;
 import javafx.scene.control.TextField;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.VBox;
+import javafx.util.Duration;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -86,6 +89,7 @@ public class IrcChatController implements Controller<BorderPane> {
     public CheckBox showLocalLogCheckBox;
     public CheckBox mentionSoundCheckBox;
     public CheckBox mentionToastCheckBox;
+    public CheckBox showOfflineUsersCheckBox;
     public Button connectButton;
     public Button disconnectButton;
     public Button testMentionNotificationButton;
@@ -124,6 +128,10 @@ public class IrcChatController implements Controller<BorderPane> {
     private boolean suppressMessageScrollTracking;
     private ScrollBar messageListScrollBar;
     private String renderedChannelName;
+    private Set<String> offlineUsers = Set.of();
+    /** Combines a burst of IRC events, such as a history replay, into one refresh. FX thread only. */
+    private final PauseTransition eventRefreshDelay = new PauseTransition(Duration.millis(150));
+    private boolean tabSelected = true;
     private final Set<String> autoLoadedHistoryChannels = new HashSet<>();
     private double localLogDividerPosition = DEFAULT_LOCAL_LOG_DIVIDER_POSITION;
 
@@ -140,6 +148,7 @@ public class IrcChatController implements Controller<BorderPane> {
         showLocalLogCheckBox.setSelected(tab.isShowIrcLocalLog());
         mentionSoundCheckBox.setSelected(tab.isMentionSoundEnabled());
         mentionToastCheckBox.setSelected(tab.isMentionToastEnabled());
+        showOfflineUsersCheckBox.setSelected(tab.isShowOfflineUsers());
         joinChannelField.setText(IrcConfiguration.DEFAULT_CHANNEL);
 
         channelListView.setItems(channels);
@@ -150,6 +159,7 @@ public class IrcChatController implements Controller<BorderPane> {
 
         configureChannelListView();
         configureMessageListView();
+        configureUserListView();
         configureMessageListScrollTracking();
         configureLocalLogSplitPane();
         configureModerationButtons();
@@ -160,6 +170,7 @@ public class IrcChatController implements Controller<BorderPane> {
             }
         });
 
+        eventRefreshDelay.setOnFinished(event -> refreshAfterEvents());
         connectionRegistration = ircClient.addConnectionListener(event ->
                 Platform.runLater(() -> updateConnectionState(event.state())));
         eventRegistration = ircClient.addEventListener(event ->
@@ -176,6 +187,12 @@ public class IrcChatController implements Controller<BorderPane> {
         autoLoadLastDayHistoryCheckBox.selectedProperty().addListener((observable, oldValue, newValue) -> {
             if (newValue) {
                 maybeAutoLoadJoinedChannelHistories();
+            }
+        });
+        showOfflineUsersCheckBox.selectedProperty().addListener((observable, oldValue, newValue) -> {
+            IrcChannelSnapshot selected = channelListView.getSelectionModel().getSelectedItem();
+            if (selected != null) {
+                renderChannel(selected.name());
             }
         });
         userSearchField.textProperty().addListener((observable, oldValue, newValue) -> {
@@ -196,6 +213,32 @@ public class IrcChatController implements Controller<BorderPane> {
                 && !nicknameField.getText().isBlank()) {
             Platform.runLater(this::connect);
         }
+    }
+
+    /** While the tab is not selected, IRC events are not drawn; selecting it shows the current state. */
+    public void followTabSelection(ObservableValue<Boolean> selected) {
+        tabSelected = selected.getValue();
+        selected.addListener((observable, oldValue, newValue) -> {
+            tabSelected = newValue;
+            if (newValue) {
+                refreshAfterEvents();
+            } else {
+                eventRefreshDelay.stop();
+            }
+        });
+    }
+
+    private void scheduleEventRefresh() {
+        // not restarted while it runs, so steady traffic cannot postpone the refresh
+        if (tabSelected && eventRefreshDelay.getStatus() != PauseTransition.Status.RUNNING) {
+            eventRefreshDelay.playFromStart();
+        }
+    }
+
+    private void refreshAfterEvents() {
+        refreshChannelListOnly();
+        // the buttons depend on the selected channel, which the refresh may just have selected
+        updateConnectionState(ircClient.getConnectionState());
     }
 
     public void connect() {
@@ -285,6 +328,7 @@ public class IrcChatController implements Controller<BorderPane> {
         tab.setShowIrcLocalLog(showLocalLogCheckBox.isSelected());
         tab.setMentionSoundEnabled(mentionSoundCheckBox.isSelected());
         tab.setMentionToastEnabled(mentionToastCheckBox.isSelected());
+        tab.setShowOfflineUsers(showOfflineUsersCheckBox.isSelected());
         IrcChannelSnapshot selected = channelListView.getSelectionModel().getSelectedItem();
         if (selected != null) {
             tab.setSelectedChannel(selected.name());
@@ -331,6 +375,7 @@ public class IrcChatController implements Controller<BorderPane> {
     }
 
     private void refreshChannelListOnly() {
+        eventRefreshDelay.stop(); // this refresh already covers the waiting events
         String selectedChannel = Optional.ofNullable(channelListView.getSelectionModel().getSelectedItem())
                 .map(IrcChannelSnapshot::name)
                 .orElse(localPreferences.getTabIrcChat().getSelectedChannel());
@@ -376,8 +421,7 @@ public class IrcChatController implements Controller<BorderPane> {
             boolean channelChanged = renderedChannelName == null || !renderedChannelName.equalsIgnoreCase(channelName);
             boolean keepBottom = channelChanged || historyLoadShouldKeepBottom || messageViewPinnedToBottom;
             messages.setAll(filterMessages(snapshot.history()));
-            users.setAll(filterUsers(snapshot.users()));
-            usersHeaderLabel.setText(String.format(Locale.ROOT, "Users (%d online)", snapshot.users().size()));
+            showUsers(snapshot);
             activeTopicLabel.setText(snapshot.topic().isBlank() ? "No topic set" : snapshot.topic());
             renderedChannelName = channelName;
             if (keepBottom) {
@@ -389,6 +433,57 @@ public class IrcChatController implements Controller<BorderPane> {
             usersHeaderLabel.setText("Users (0 online)");
             activeTopicLabel.setText("No topic set");
             renderedChannelName = channelName;
+        });
+    }
+
+    private void showUsers(IrcChannelSnapshot snapshot) {
+        Set<String> previouslyOffline = offlineUsers;
+        offlineUsers = offlineUsers(snapshot);
+        List<String> shown = visibleUsers(snapshot.users(), offlineUsers, showOfflineUsersCheckBox.isSelected(), userSearchField.getText());
+        if (!users.equals(shown)) {
+            // users come and go all the time; that must not drop the one selected for a kick
+            String selectedUser = userListView.getSelectionModel().getSelectedItem();
+            users.setAll(shown);
+            if (selectedUser != null && shown.contains(selectedUser)) {
+                userListView.getSelectionModel().select(selectedUser);
+            } else {
+                userListView.getSelectionModel().clearSelection();
+            }
+        } else if (!previouslyOffline.equals(offlineUsers)) {
+            userListView.refresh();
+        }
+        usersHeaderLabel.setText(usersHeader(snapshot, showOfflineUsersCheckBox.isSelected()));
+    }
+
+    static String usersHeader(IrcChannelSnapshot snapshot, boolean showOffline) {
+        int members = snapshot.users().size();
+        if (!snapshot.presenceKnown() && members > 0) {
+            return String.format(Locale.ROOT, "Users (%d, checking who is online)", members);
+        }
+        int online = snapshot.onlineUsers().size();
+        return showOffline
+                ? String.format(Locale.ROOT, "Users (%d online, %d offline)", online, members - online)
+                : String.format(Locale.ROOT, "Users (%d online)", online);
+    }
+
+    /** Empty until the server has said who is connected, so that nobody is hidden by mistake. */
+    static Set<String> offlineUsers(IrcChannelSnapshot snapshot) {
+        if (!snapshot.presenceKnown()) {
+            return Set.of();
+        }
+        Set<String> offline = new HashSet<>(snapshot.users());
+        snapshot.onlineUsers().forEach(offline::remove);
+        return offline;
+    }
+
+    private void configureUserListView() {
+        userListView.setCellFactory(listView -> new ListCell<>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                setText(empty ? null : item);
+                setOpacity(!empty && offlineUsers.contains(item) ? 0.5 : 1);
+            }
         });
     }
 
@@ -582,25 +677,31 @@ public class IrcChatController implements Controller<BorderPane> {
                 .toList();
     }
 
-    private List<String> filterUsers(List<String> channelUsers) {
-        String filter = userSearchField.getText() == null ? "" : userSearchField.getText().trim().toLowerCase(Locale.ROOT);
+    /** Online users before offline ones, and moderators first in each group. */
+    static List<String> visibleUsers(List<String> channelUsers, Set<String> offline, boolean showOffline, String search) {
+        String filter = search == null ? "" : search.trim().toLowerCase(Locale.ROOT);
         return channelUsers.stream()
+                .filter(user -> showOffline || !offline.contains(user))
+                .filter(user -> filter.isBlank() || stripPrefix(user).toLowerCase(Locale.ROOT).contains(filter))
                 .sorted((left, right) -> {
+                    int offlineCompare = Boolean.compare(offline.contains(left), offline.contains(right));
+                    if (offlineCompare != 0) {
+                        return offlineCompare;
+                    }
                     int moderatorCompare = Boolean.compare(!isModerator(left), !isModerator(right));
                     if (moderatorCompare != 0) {
                         return moderatorCompare;
                     }
                     return stripPrefix(left).compareToIgnoreCase(stripPrefix(right));
                 })
-                .filter(user -> filter.isBlank() || stripPrefix(user).toLowerCase(Locale.ROOT).contains(filter))
                 .toList();
     }
 
-    private boolean isModerator(String nick) {
+    private static boolean isModerator(String nick) {
         return !nick.isBlank() && "@&~%".indexOf(nick.charAt(0)) >= 0;
     }
 
-    private String stripPrefix(String nick) {
+    private static String stripPrefix(String nick) {
         if (nick == null) {
             return "";
         }
@@ -733,7 +834,10 @@ public class IrcChatController implements Controller<BorderPane> {
     }
 
     private void handleIrcEvent(com.faforever.moderatorclient.irc.IrcEvent event) {
-        refreshChannelListOnly();
+        if (event instanceof com.faforever.moderatorclient.irc.IrcDebugTrafficEvent) {
+            return; // changes nothing the tab shows
+        }
+        scheduleEventRefresh();
         if (!(event instanceof com.faforever.moderatorclient.irc.IrcChannelNotificationEvent notification)) {
             return;
         }

@@ -21,10 +21,12 @@ import org.jetbrains.annotations.NotNull;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
@@ -137,34 +139,79 @@ public class BanService {
         applicationEventPublisher.publishEvent(new RefreshTokenRevocationEvent(playerId, status, detail));
     }
 
+    /** Every ban, newest first. Logs a warning if the server has more bans than it returned. */
     public CompletableFuture<List<BanInfoFX>> getLatestBans() {
-        return CompletableFuture.supplyAsync(() -> {
-            List<BanInfoFX> allBanInfos = new ArrayList<>();
-            int currentPage = 1;
-            List<BanInfo> banInfos;
+        return CompletableFuture.supplyAsync(() -> loadAllBans(false));
+    }
 
-            do {
-                banInfos = fafApi.getPage(BanInfo.class, ElideNavigator.of(BanInfo.class)
-                                .collection()
-                                .addInclude("player")
-                                .addInclude("author")
-                                .addInclude("revokeAuthor")
-                                .addSortingRule("createTime", false),
-                        environmentProperties.getMaxPageSizeBans(),
-                        currentPage,
-                        ImmutableMap.of()
-                );
+    /**
+     * Every ban, newest first. Fails when bans are missing or the server gave no total to check against, for callers
+     * that act on missing bans.
+     */
+    public CompletableFuture<List<BanInfoFX>> getCompleteBans() {
+        return CompletableFuture.supplyAsync(() -> loadAllBans(true));
+    }
 
-                List<BanInfoFX> mappedBanInfos = banInfos.stream()
-                        .map(banInfoMapper::map)
-                        .toList();
-                allBanInfos.addAll(mappedBanInfos);
+    private List<BanInfoFX> loadAllBans(boolean failIfIncomplete) {
+        // Counted first: a ban added during the load may only make the list longer than expected.
+        OptionalLong expected = countBans();
+        if (failIfIncomplete && expected.isEmpty()) {
+            throw new IllegalStateException("The server gave no total number of bans, so missing bans would go unnoticed");
+        }
+        List<BanInfoFX> allBanInfos = new ArrayList<>();
+        int pageSize = environmentProperties.getMaxPageSizeBans();
+        int currentPage = 1;
+        List<BanInfo> banInfos;
 
-                currentPage++;
-            } while (banInfos.size() == environmentProperties.getMaxPageSizeBans());
+        do {
+            banInfos = fafApi.getPage(BanInfo.class, ElideNavigator.of(BanInfo.class)
+                            .collection()
+                            .addInclude("player")
+                            .addInclude("author")
+                            .addInclude("revokeAuthor")
+                            .addSortingRule("createTime", false),
+                    pageSize,
+                    currentPage,
+                    ImmutableMap.of()
+            );
+            banInfos.stream().map(banInfoMapper::map).forEach(allBanInfos::add);
+            currentPage++;
+        } while (banInfos.size() == pageSize);
 
-            return allBanInfos;
-        });
+        long loaded = allBanInfos.stream().map(BanInfoFX::getId).distinct().count();
+        if (expected.isPresent() && loaded < expected.getAsLong()) {
+            String message = "Only " + loaded + " of " + expected.getAsLong() + " bans were loaded";
+            if (failIfIncomplete) {
+                throw new IllegalStateException(message);
+            }
+            log.warn(message);
+        } else {
+            log.info("Loaded {} bans, the server reported {}", loaded,
+                    expected.isPresent() ? expected.getAsLong() : "no total");
+        }
+        return allBanInfos;
+    }
+
+    private OptionalLong countBans() {
+        try {
+            return fafApi.count(ElideNavigator.of(BanInfo.class).collection());
+        } catch (RuntimeException e) {
+            log.warn("Could not count the bans on the server, so the loaded list cannot be checked", e);
+            return OptionalLong.empty();
+        }
+    }
+
+    /** Every ban created, changed or revoked at or after the given time. */
+    public CompletableFuture<List<BanInfoFX>> getBansChangedSince(Instant since) {
+        return CompletableFuture.supplyAsync(() -> fafApi.getAll(BanInfo.class, ElideNavigator.of(BanInfo.class)
+                        .collection()
+                        .setFilter(ElideNavigator.qBuilder().instant("updateTime").after(since, false))
+                        .addInclude("player")
+                        .addInclude("author")
+                        .addInclude("revokeAuthor")
+                        .addSortingRule("id", true)).stream()
+                .map(banInfoMapper::map)
+                .toList());
     }
 
     public BanInfoFX getBanInfoById(String banInfoId) {

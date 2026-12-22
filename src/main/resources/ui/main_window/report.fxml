@@ -54,7 +54,7 @@
                         onAction="#onOpenLogsInNotepadPlusPlus" minWidth="150"/>
                 <Button fx:id="copyModeratorEventsButton" text="Moderator Events" onAction="#onCopyModeratorEvents" minWidth="150"/>
                 <Button fx:id="copyAllForAiButton" text="All for AI" onAction="#onCopyAllForAi" minWidth="150" disable="true">
-                    <tooltip><Tooltip text="Full chat log, all moderator events and the AI prompt (Settings) in one copy"/></tooltip>
+                    <tooltip><Tooltip text="Report description, full chat log, all moderator events and the AI prompt (Settings) in one copy"/></tooltip>
                 </Button>
 
                 <Separator minHeight="5"/>

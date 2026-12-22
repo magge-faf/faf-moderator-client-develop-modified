@@ -12,30 +12,30 @@ import static org.mockito.Mockito.when;
 
 class MessageParserTest {
     @Test
-    void parsesWhoUserAndCompletionNumerics() {
+    void parsesNamesAndCompletionNumerics() {
         MessageParser parser = new MessageParser();
-        ClientReceiveNumericEvent whoEvent = Mockito.mock(ClientReceiveNumericEvent.class);
-        when(whoEvent.getNumeric()).thenReturn(352);
-        when(whoEvent.getParameters()).thenReturn(List.of("me", "#aeolus", "user", "host", "server", "Moderator", "H", "0 real"));
+        ClientReceiveNumericEvent namesEvent = Mockito.mock(ClientReceiveNumericEvent.class);
+        when(namesEvent.getNumeric()).thenReturn(353);
+        when(namesEvent.getParameters()).thenReturn(List.of("me", "=", "#aeolus", "@+Moderator!user@host %half plain "));
 
-        MessageParser.WhoUser whoUser = parser.parseWhoUser(whoEvent).orElseThrow();
-        assertEquals("#aeolus", whoUser.channel());
-        assertEquals("Moderator", whoUser.nick());
+        MessageParser.ChannelNames names = parser.parseNames(namesEvent).orElseThrow();
+        assertEquals("#aeolus", names.channel());
+        assertEquals(List.of("Moderator", "half", "plain"), names.nicks());
 
         ClientReceiveNumericEvent completeEvent = Mockito.mock(ClientReceiveNumericEvent.class);
-        when(completeEvent.getNumeric()).thenReturn(315);
-        when(completeEvent.getParameters()).thenReturn(List.of("me", "#aeolus", "End of WHO list"));
+        when(completeEvent.getNumeric()).thenReturn(366);
+        when(completeEvent.getParameters()).thenReturn(List.of("me", "#aeolus", "End of NAMES list"));
 
-        assertEquals("#aeolus", parser.parseWhoComplete(completeEvent).orElseThrow());
+        assertEquals("#aeolus", parser.parseNamesComplete(completeEvent).orElseThrow());
     }
 
     @Test
-    void ignoresTooShortWhoNumeric() {
+    void ignoresTooShortNamesNumeric() {
         MessageParser parser = new MessageParser();
-        ClientReceiveNumericEvent whoEvent = Mockito.mock(ClientReceiveNumericEvent.class);
-        when(whoEvent.getNumeric()).thenReturn(352);
-        when(whoEvent.getParameters()).thenReturn(List.of("me", "#aeolus"));
+        ClientReceiveNumericEvent namesEvent = Mockito.mock(ClientReceiveNumericEvent.class);
+        when(namesEvent.getNumeric()).thenReturn(353);
+        when(namesEvent.getParameters()).thenReturn(List.of("me", "#aeolus"));
 
-        assertTrue(parser.parseWhoUser(whoEvent).isEmpty());
+        assertTrue(parser.parseNames(namesEvent).isEmpty());
     }
 }

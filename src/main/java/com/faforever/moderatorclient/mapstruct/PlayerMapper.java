@@ -30,7 +30,7 @@ public abstract class PlayerMapper {
 
     @AfterMapping
     protected void mapBans(Player dto, @MappingTarget PlayerFX playerFX) {
-        if (dto == null || dto.getBans() == null) {
+        if (dto == null || dto.getBans() == null || dto.getBans().isEmpty()) {
             return;
         }
 
