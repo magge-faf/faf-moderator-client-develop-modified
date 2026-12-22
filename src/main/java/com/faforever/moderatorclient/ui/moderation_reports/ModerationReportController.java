@@ -1022,6 +1022,31 @@ public class ModerationReportController implements Controller<Region> {
         return warningTemplate;
     }
 
+    /** Set up once: handlers added per refresh would pile up and each keep that refresh's reports in memory. */
+    private void initializeMostReportedAccountsTable() {
+        showFullReportersOnHover();
+
+        mostReportedAccountsTableView.getSelectionModel().selectedItemProperty().addListener((obs, oldSelection, newSelection) -> {
+            if (newSelection != null) {
+                String fullPlayer = newSelection.getPlayer();
+                String playerNameOnly = fullPlayer.split("\\s*\\[")[0];
+                playerNameFilterTextField.setText(playerNameOnly);
+            }
+        });
+
+        // Ctrl + C copy functionality
+        mostReportedAccountsTableView.setOnKeyPressed(event -> {
+            if (event.isControlDown() && event.getCode() == KeyCode.C) {
+                Offender selectedOffender = mostReportedAccountsTableView.getSelectionModel().getSelectedItem();
+                if (selectedOffender != null) {
+                    StringSelection stringSelection = new StringSelection(selectedOffender.getPlayer());
+                    java.awt.datatransfer.Clipboard clipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
+                    clipboard.setContents(stringSelection, null);
+                }
+            }
+        });
+    }
+
     private void showInTableRepeatedOffenders(List<ModerationReportFX> reps) {
         Task<Void> task = new Task<>() {
             @Override
@@ -1091,27 +1116,6 @@ public class ModerationReportController implements Controller<Region> {
 
                 Platform.runLater(() -> {
                     mostReportedAccountsTableView.setItems(FXCollections.observableArrayList(offenders));
-                    showFullReportersOnHover();
-
-                    mostReportedAccountsTableView.getSelectionModel().selectedItemProperty().addListener((obs, oldSelection, newSelection) -> {
-                        if (newSelection != null) {
-                            String fullPlayer = newSelection.getPlayer();
-                            String playerNameOnly = fullPlayer.split("\\s*\\[")[0];
-                            playerNameFilterTextField.setText(playerNameOnly);
-                        }
-                    });
-
-                    // Ctrl + C copy functionality
-                    mostReportedAccountsTableView.setOnKeyPressed(event -> {
-                        if (event.isControlDown() && event.getCode() == KeyCode.C) {
-                            Offender selectedOffender = mostReportedAccountsTableView.getSelectionModel().getSelectedItem();
-                            if (selectedOffender != null) {
-                                StringSelection stringSelection = new StringSelection(selectedOffender.getPlayer());
-                                java.awt.datatransfer.Clipboard clipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
-                                clipboard.setContents(stringSelection, null);
-                            }
-                        }
-                    });
                 });
 
                 return null;
@@ -2182,6 +2186,7 @@ public class ModerationReportController implements Controller<Region> {
         initializeItemMapAndListeners();
         initializeReportTableView();
         initializeReportStats();
+        initializeMostReportedAccountsTable();
         initializeUserTableView();
         Text messageTextNoSelection = new Text("Please select a report to view details.");
         chatLogTextFlow.getChildren().clear();
