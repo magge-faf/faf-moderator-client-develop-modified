@@ -3197,8 +3197,8 @@ public class UserManagementController implements Controller<SplitPane> {
         clearSelectionButton.disableProperty().bind(chartSelection.selectedGameCountProperty().isEqualTo(0));
         clearSelectionButton.setOnAction(e -> chartSelection.clear());
         AtomicReference<List<GamePlayerStatsFX>> chartPublished = new AtomicReference<>(List.of());
-        chartSelection.selectedGameCountProperty().addListener((obs, o, n) -> {
-            if (n.intValue() > 0) {
+        chartSelection.setOnChanged(() -> {
+            if (chartSelection.selectedGameCountProperty().get() > 0) {
                 chartPublished.set(chartSelection.selectedGames());
                 selectedGames.set(chartPublished.get());
             } else if (selectedGames.get() == chartPublished.get()) {
@@ -3743,6 +3743,7 @@ public class UserManagementController implements Controller<SplitPane> {
         private final Map<javafx.scene.Node, RatingChartPoint> points = new LinkedHashMap<>();
         private final Set<javafx.scene.Node> selected = new LinkedHashSet<>();
         private final IntegerProperty selectedGameCount = new SimpleIntegerProperty();
+        private Runnable onChanged = () -> { };
 
         void register(javafx.scene.Node node, RatingChartPoint point, String resultClass) {
             points.put(node, point);
@@ -3759,17 +3760,17 @@ public class UserManagementController implements Controller<SplitPane> {
         }
 
         void setSelected(javafx.scene.Node node, boolean select) {
-            if (mark(node, select)) publishCount();
+            if (mark(node, select)) publish();
         }
 
-        /** Adds the nodes and publishes the new count once. */
+        /** Adds the nodes and publishes the change once. */
         void select(Collection<javafx.scene.Node> nodes) {
             boolean changed = false;
             for (javafx.scene.Node node : nodes) changed |= mark(node, true);
-            if (changed) publishCount();
+            if (changed) publish();
         }
 
-        /** Selects exactly the nodes and publishes the new count once. */
+        /** Selects exactly the nodes and publishes the change once. */
         void replaceWith(Collection<javafx.scene.Node> nodes) {
             Set<javafx.scene.Node> wanted = new HashSet<>(nodes);
             boolean changed = false;
@@ -3777,7 +3778,7 @@ public class UserManagementController implements Controller<SplitPane> {
                 if (!wanted.contains(node)) changed |= mark(node, false);
             }
             for (javafx.scene.Node node : nodes) changed |= mark(node, true);
-            if (changed) publishCount();
+            if (changed) publish();
         }
 
         void clear() {
@@ -3791,8 +3792,14 @@ public class UserManagementController implements Controller<SplitPane> {
             return true;
         }
 
-        private void publishCount() {
+        private void publish() {
             selectedGameCount.set(selectedGameIds().size());
+            onChanged.run();
+        }
+
+        /** Runs after every change of the selected points, also when the number of games stays the same. */
+        void setOnChanged(Runnable onChanged) {
+            this.onChanged = onChanged;
         }
 
         /** Distinct game ids of the selected points, oldest game first. */
