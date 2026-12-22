@@ -2168,6 +2168,9 @@ public class ModerationReportController implements Controller<Region> {
         statusChoiceBox.setItems(FXCollections.observableArrayList(ChooseableStatus.values()));
         statusChoiceBox.getSelectionModel().select(ChooseableStatus.AWAITING_PROCESSING); // Set Default Selection
         editReportButton.disableProperty().bind(reportTableView.getSelectionModel().selectedItemProperty().isNull());
+        ObservableList<ModerationReportFX> selectedReports = reportTableView.getSelectionModel().getSelectedItems();
+        editReportButton.textProperty().bind(Bindings.createStringBinding(
+                () -> selectedReports.size() > 1 ? "Edit (" + selectedReports.size() + ")" : "Edit", selectedReports));
         initializeItemMapAndListeners();
         initializeReportTableView();
         initializeReportStats();
