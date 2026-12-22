@@ -3085,7 +3085,11 @@ public class ModerationReportController implements Controller<Region> {
     private static final String RENAMED_SINCE_GAME = "[i] Renamed since this game:";
     private static final long PREVIOUS_NAMES_TIMEOUT_SECONDS = 5;
 
-    private final Map<String, List<String>> previousNamesByUserId = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Loaded again when the login differs, because a rename adds a previous name. */
+    private record PreviousNames(String login, List<String> names) {
+    }
+
+    private final Map<String, PreviousNames> previousNamesByUserId = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** Tells which name the account had in the replay, when it was another one than now. */
     static Optional<String> renamedInfo(String role, PlayerFX player, Map<String, String> replayNamesByUserId) {
@@ -3146,14 +3150,15 @@ public class ModerationReportController implements Controller<Region> {
         if (userId == null) {
             return Optional.empty();
         }
-        List<String> cached = previousNamesByUserId.get(userId);
-        if (cached != null) {
-            return Optional.of(cached);
+        String login = String.valueOf(player.getLogin());
+        PreviousNames cached = previousNamesByUserId.get(userId);
+        if (cached != null && cached.login().equals(login)) {
+            return Optional.of(cached.names());
         }
         try {
             return Optional.of(CompletableFuture.supplyAsync(() -> {
                 List<String> names = userService.findPreviousNames(userId);
-                previousNamesByUserId.put(userId, names);
+                previousNamesByUserId.put(userId, new PreviousNames(login, names));
                 return names;
             }, BACKGROUND_EXECUTOR).get(PREVIOUS_NAMES_TIMEOUT_SECONDS, TimeUnit.SECONDS));
         } catch (InterruptedException e) {
