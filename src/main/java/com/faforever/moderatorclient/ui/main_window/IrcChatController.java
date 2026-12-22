@@ -22,7 +22,9 @@ import com.faforever.moderatorclient.ui.Controller;
 import com.faforever.moderatorclient.ui.IrcMentionNotificationService;
 import com.faforever.moderatorclient.ui.StageHolder;
 import com.faforever.moderatorclient.ui.domain.PlayerFX;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
+import javafx.beans.value.ObservableValue;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.fxml.FXML;
@@ -39,6 +41,7 @@ import javafx.scene.control.SplitPane;
 import javafx.scene.control.TextField;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.VBox;
+import javafx.util.Duration;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -126,6 +129,9 @@ public class IrcChatController implements Controller<BorderPane> {
     private ScrollBar messageListScrollBar;
     private String renderedChannelName;
     private Set<String> offlineUsers = Set.of();
+    /** Combines a burst of IRC events, such as a history replay, into one refresh. FX thread only. */
+    private final PauseTransition eventRefreshDelay = new PauseTransition(Duration.millis(150));
+    private boolean tabSelected = true;
     private final Set<String> autoLoadedHistoryChannels = new HashSet<>();
     private double localLogDividerPosition = DEFAULT_LOCAL_LOG_DIVIDER_POSITION;
 
@@ -164,6 +170,7 @@ public class IrcChatController implements Controller<BorderPane> {
             }
         });
 
+        eventRefreshDelay.setOnFinished(event -> refreshAfterEvents());
         connectionRegistration = ircClient.addConnectionListener(event ->
                 Platform.runLater(() -> updateConnectionState(event.state())));
         eventRegistration = ircClient.addEventListener(event ->
@@ -206,6 +213,32 @@ public class IrcChatController implements Controller<BorderPane> {
                 && !nicknameField.getText().isBlank()) {
             Platform.runLater(this::connect);
         }
+    }
+
+    /** While the tab is not selected, IRC events are not drawn; selecting it shows the current state. */
+    public void followTabSelection(ObservableValue<Boolean> selected) {
+        tabSelected = selected.getValue();
+        selected.addListener((observable, oldValue, newValue) -> {
+            tabSelected = newValue;
+            if (newValue) {
+                refreshAfterEvents();
+            } else {
+                eventRefreshDelay.stop();
+            }
+        });
+    }
+
+    private void scheduleEventRefresh() {
+        // not restarted while it runs, so steady traffic cannot postpone the refresh
+        if (tabSelected && eventRefreshDelay.getStatus() != PauseTransition.Status.RUNNING) {
+            eventRefreshDelay.playFromStart();
+        }
+    }
+
+    private void refreshAfterEvents() {
+        refreshChannelListOnly();
+        // the buttons depend on the selected channel, which the refresh may just have selected
+        updateConnectionState(ircClient.getConnectionState());
     }
 
     public void connect() {
@@ -342,6 +375,7 @@ public class IrcChatController implements Controller<BorderPane> {
     }
 
     private void refreshChannelListOnly() {
+        eventRefreshDelay.stop(); // this refresh already covers the waiting events
         String selectedChannel = Optional.ofNullable(channelListView.getSelectionModel().getSelectedItem())
                 .map(IrcChannelSnapshot::name)
                 .orElse(localPreferences.getTabIrcChat().getSelectedChannel());
@@ -800,7 +834,10 @@ public class IrcChatController implements Controller<BorderPane> {
     }
 
     private void handleIrcEvent(com.faforever.moderatorclient.irc.IrcEvent event) {
-        refreshChannelListOnly();
+        if (event instanceof com.faforever.moderatorclient.irc.IrcDebugTrafficEvent) {
+            return; // changes nothing the tab shows
+        }
+        scheduleEventRefresh();
         if (!(event instanceof com.faforever.moderatorclient.irc.IrcChannelNotificationEvent notification)) {
             return;
         }

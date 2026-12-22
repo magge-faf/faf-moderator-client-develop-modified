@@ -483,6 +483,7 @@ public class MainController implements Controller<TabPane>, DisposableBean {
         if (checkPermissionForTab(ircChatTab, GroupPermission.ROLE_ADMIN_MODERATION_REPORT)) {
             ircChatController = uiService.loadFxml("ui/main_window/ircChatTab.fxml");
             ircChatTab.setContent(ircChatController.getRoot());
+            ircChatController.followTabSelection(ircChatTab.selectedProperty());
         }
     }
 
