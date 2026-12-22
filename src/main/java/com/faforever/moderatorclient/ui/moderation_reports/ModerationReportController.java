@@ -2168,6 +2168,9 @@ public class ModerationReportController implements Controller<Region> {
         statusChoiceBox.setItems(FXCollections.observableArrayList(ChooseableStatus.values()));
         statusChoiceBox.getSelectionModel().select(ChooseableStatus.AWAITING_PROCESSING); // Set Default Selection
         editReportButton.disableProperty().bind(reportTableView.getSelectionModel().selectedItemProperty().isNull());
+        ObservableList<ModerationReportFX> selectedReports = reportTableView.getSelectionModel().getSelectedItems();
+        editReportButton.textProperty().bind(Bindings.createStringBinding(
+                () -> selectedReports.size() > 1 ? "Edit (" + selectedReports.size() + ")" : "Edit", selectedReports));
         initializeItemMapAndListeners();
         initializeReportTableView();
         initializeReportStats();
@@ -2482,6 +2485,10 @@ public class ModerationReportController implements Controller<Region> {
     @Getter
     private final AtomicInteger activeApiRequests = new AtomicInteger(0);
 
+    private static final int ALL_REPORTS_PAGE_SIZE = 1_000;
+    /** Kept low on purpose: the API server is shared with every player. */
+    private static final int ALL_REPORTS_PARALLEL_REQUESTS = 6;
+
     public void onRefreshInitialReports() {
         synchronized (reportLock) {
             if (isFetchingReport) {
@@ -2492,8 +2499,6 @@ public class ModerationReportController implements Controller<Region> {
         }
 
         int initialPageSize = Integer.parseInt(localPreferences.getTabReports().getInitialReportsLoadingTextField());
-        int fullPageSize = 10_000;
-        int batchSize = 2;
 
         activeApiRequests.incrementAndGet();
         long refresh = ++reportRefreshGeneration;
@@ -2512,7 +2517,8 @@ public class ModerationReportController implements Controller<Region> {
             });
 
             // Step 2: Load all reports in background
-            moderationReportService.getAllReportsPaged(fullPageSize, batchSize)
+            moderationReportService.getAllReportsPaged(ALL_REPORTS_PAGE_SIZE, ALL_REPORTS_PARALLEL_REQUESTS,
+                            loaded -> showReportLoadProgress(refresh, loaded))
                     .thenAccept(allReports -> Platform.runLater(() -> {
                         if (refresh != reportRefreshGeneration) {
                             return;
@@ -2561,6 +2567,14 @@ public class ModerationReportController implements Controller<Region> {
             // The full load never started, so release the refresh here or Refresh stays blocked.
             finishReportRequest();
             return null;
+        });
+    }
+
+    private void showReportLoadProgress(long refresh, int loaded) {
+        Platform.runLater(() -> {
+            if (refresh == reportRefreshGeneration) {
+                setReportStatsTitle("Stats (partial: " + loaded + " fetched, loading rest…)");
+            }
         });
     }
 
