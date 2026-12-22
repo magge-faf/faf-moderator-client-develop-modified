@@ -64,8 +64,6 @@ import org.slf4j.Logger;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.awt.Desktop;
-import java.awt.GraphicsEnvironment;
 import java.io.*;
 import java.net.URI;
 import java.net.URL;
@@ -3141,32 +3139,14 @@ public class ViewHelper {
             return;
         }
 
-        try {
-            if (!GraphicsEnvironment.isHeadless() && Desktop.isDesktopSupported()
-                    && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(uri);
-            } else {
-                List<String> allowedBrowsers = Arrays.asList("chrome", "firefox", "Microsoft Edge", "edge", "msedge", "iexplore");
-                String lowerBrowser = browser.toLowerCase();
-
-                boolean isAllowed = allowedBrowsers.stream().anyMatch(allowed -> lowerBrowser.contains(allowed.toLowerCase()));
-
-                if (!isAllowed) {
-                    log.warn("Browser not in allow-list: {}", browser);
-                    throw new SecurityException("Browser not permitted: " + browser);
-                }
-
-                ProcessBuilder pb;
-                if ("Microsoft Edge".equalsIgnoreCase(browser)) {
-                    pb = new ProcessBuilder("cmd", "/c", "start", "microsoft-edge:" + url);
-                } else {
-                    pb = new ProcessBuilder("cmd", "/c", "start", browser, url);
-                }
-                pb.start();
+        String chosenBrowser = browser;
+        Thread.ofVirtual().name("open-browser").start(() -> {
+            try {
+                BrowserLauncher.open(uri, chosenBrowser);
+            } catch (Exception e) {
+                log.warn("Failed to open URL: {}", url, e);
             }
-        } catch (Exception e) {
-            log.warn("Failed to open URL: {}", url, e);
-        }
+        });
     }
 
     public static String promptForBrowserSelection(LocalPreferences localPreferences) {

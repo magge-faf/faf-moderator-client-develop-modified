@@ -5187,59 +5187,12 @@ public class ModerationReportController implements Controller<Region> {
         return NOTIFY_CHAT_MESSAGE_PATTERN.matcher(message).find();
     }
 
-    public void onCreateReportForumReporterButton() throws IOException {
-        openForumSearch(createReportForumReporterButton.getId());
+    public void onCreateReportForumReporterButton() {
+        ViewHelper.openForumSearch(createReportForumReporterButton.getId(), localPreferences);
     }
 
-    public void onCreateReportForumOffenderButton() throws IOException {
-        openForumSearch(createReportForumOffenderButton.getId());
-    }
-
-    private void openForumSearch(String userId) throws IOException {
-        if (userId == null || userId.isBlank()) {
-            return;
-        }
-
-        String url = ViewHelper.forumSearchUrl(userId);
-
-        String browser = String.valueOf(localPreferences.getUi().getBrowserComboBox());
-
-        if ("selectBrowser".equalsIgnoreCase(browser)) {
-            browser = ViewHelper.promptForBrowserSelection(localPreferences);
-            if (browser == null) {
-                return;
-            }
-        }
-
-        // Use Desktop.browse() when available to avoid command injection risks
-        try {
-            if (!GraphicsEnvironment.isHeadless() && Desktop.isDesktopSupported()
-                    && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(URI.create(url));
-            } else {
-                // Fallback to ProcessBuilder with strict validation for Windows-specific browser launch
-                List<String> allowedBrowsers = Arrays.asList("chrome", "firefox", "Microsoft Edge", "edge", "msedge", "iexplore");
-                String lowerBrowser = browser.toLowerCase();
-
-                boolean isAllowed = allowedBrowsers.stream().anyMatch(allowed -> lowerBrowser.contains(allowed.toLowerCase()));
-
-                if (!isAllowed) {
-                    log.warn("Browser not in allow-list: {}", browser);
-                    throw new SecurityException("Browser not permitted: " + browser);
-                }
-
-                ProcessBuilder pb;
-                if ("Microsoft Edge".equalsIgnoreCase(browser)) {
-                    pb = new ProcessBuilder("cmd", "/c", "start", "microsoft-edge:" + url);
-                } else {
-                    pb = new ProcessBuilder("cmd", "/c", "start", browser, url);
-                }
-                pb.start();
-            }
-        } catch (Exception e) {
-            log.error("Failed to open forum URL in browser", e);
-            throw new IOException("Failed to open forum URL", e);
-        }
+    public void onCreateReportForumOffenderButton() {
+        ViewHelper.openForumSearch(createReportForumOffenderButton.getId(), localPreferences);
     }
 
     private record DateRange(OffsetDateTime start, OffsetDateTime end) {
