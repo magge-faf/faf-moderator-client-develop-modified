@@ -26,6 +26,27 @@ class UserManagerTest {
     }
 
     @Test
+    void operatorKeepsPrefixAndPresenceWhenRenamedAndLeavesCompletely() {
+        UserManager userManager = new UserManager();
+        userManager.addUser("#aeolus", "Alice");
+        userManager.setOnline("Alice", true);
+        userManager.promoteUserPrefix("#aeolus", "Alice", "@");
+        userManager.startNames("#aeolus");
+        userManager.addName("#aeolus", "@Alice");
+
+        userManager.renameUser("Alice", "Bob");
+
+        assertEquals(List.of("@Bob"), userManager.getUsers("#aeolus"));
+        userManager.completeNames("#aeolus");
+        assertEquals(List.of("@Bob"), userManager.getUsers("#aeolus"));
+        assertEquals(List.of("@Bob"), userManager.onlineOf(userManager.getUsers("#aeolus")));
+
+        userManager.removeUser("#aeolus", "Bob");
+
+        assertEquals(List.of(), userManager.getUsers("#aeolus"));
+    }
+
+    @Test
     void replacesUsersFromNamesAndTracksMembership() {
         UserManager userManager = new UserManager();
         userManager.addUser("#aeolus", "existing");

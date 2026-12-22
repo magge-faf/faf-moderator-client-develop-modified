@@ -78,11 +78,11 @@ final class UserManager {
         }
         NavigableSet<String> users = usersByChannel.get(channel);
         if (users != null) {
-            users.remove(normalized);
+            removeMember(users, normalized);
         }
         NavigableSet<String> pendingUsers = pendingNamesByChannel.get(channel);
         if (pendingUsers != null) {
-            pendingUsers.remove(normalized);
+            removeMember(pendingUsers, normalized);
         }
     }
 
@@ -95,16 +95,25 @@ final class UserManager {
         if (onlineNicks.remove(presenceKey(oldNick))) {
             onlineNicks.add(presenceKey(newNick));
         }
-        usersByChannel.values().forEach(users -> {
-            if (users.remove(normalizedOld)) {
-                users.add(normalizedNew);
-            }
+        usersByChannel.values().forEach(users -> renameMember(users, normalizedOld, normalizedNew));
+        pendingNamesByChannel.values().forEach(users -> renameMember(users, normalizedOld, normalizedNew));
+    }
+
+    /** Members are listed with their prefix, for example "@Alice", while the server's events name only "Alice". */
+    private static void renameMember(NavigableSet<String> users, String oldNick, String newNick) {
+        users.stream().filter(user -> isMember(user, oldNick)).toList().forEach(user -> {
+            String prefix = user.substring(0, user.length() - stripPrefix(user).length());
+            users.remove(user);
+            users.add(prefix + stripPrefix(newNick));
         });
-        pendingNamesByChannel.values().forEach(users -> {
-            if (users.remove(normalizedOld)) {
-                users.add(normalizedNew);
-            }
-        });
+    }
+
+    private static void removeMember(NavigableSet<String> users, String nick) {
+        users.removeIf(user -> isMember(user, nick));
+    }
+
+    private static boolean isMember(String user, String nick) {
+        return stripPrefix(user).equalsIgnoreCase(stripPrefix(nick));
     }
 
     void promoteUserPrefix(String channel, String nick, String prefix) {
@@ -148,8 +157,8 @@ final class UserManager {
             return;
         }
         onlineNicks.remove(presenceKey(nick));
-        usersByChannel.values().forEach(users -> users.remove(normalized));
-        pendingNamesByChannel.values().forEach(users -> users.remove(normalized));
+        usersByChannel.values().forEach(users -> removeMember(users, normalized));
+        pendingNamesByChannel.values().forEach(users -> removeMember(users, normalized));
     }
 
     void startNames(String channel) {
