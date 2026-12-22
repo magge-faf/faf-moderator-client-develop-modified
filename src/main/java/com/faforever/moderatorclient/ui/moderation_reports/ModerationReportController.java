@@ -2512,6 +2512,8 @@ public class ModerationReportController implements Controller<Region> {
     private static final java.time.Duration FULL_REPORT_LOAD_INTERVAL = java.time.Duration.ofMinutes(30);
     /** When all reports were last loaded completely. FX thread only. */
     private Instant lastFullReportLoad;
+    /** From when on the next refresh asks for changes, by the server's clock. FX thread only. */
+    private Instant reportChangesNeededSince;
 
     public void onRefreshInitialReports() {
         synchronized (reportLock) {
@@ -2524,11 +2526,10 @@ public class ModerationReportController implements Controller<Region> {
 
         activeApiRequests.incrementAndGet();
         long refresh = ++reportRefreshGeneration;
-        Optional<Instant> changesSince = ReportListUpdate.changesNeededSince(cachedReports);
         boolean fullLoadIsRecent = lastFullReportLoad != null
                 && java.time.Duration.between(lastFullReportLoad, Instant.now()).compareTo(FULL_REPORT_LOAD_INTERVAL) < 0;
-        if (fullLoadIsRecent && changesSince.isPresent()) {
-            loadChangedReports(refresh, changesSince.get());
+        if (fullLoadIsRecent && reportChangesNeededSince != null) {
+            loadChangedReports(refresh, reportChangesNeededSince);
         } else {
             loadAllReports(refresh);
         }
@@ -2542,6 +2543,7 @@ public class ModerationReportController implements Controller<Region> {
                 .thenCompose(changedReports -> banService.getBansChangedSince(since).thenAcceptAsync(changedBans -> {
                     List<ModerationReportFX> reports = ReportListUpdate.merge(cachedReports, changedReports);
                     ReportListUpdate.applyBans(reports, changedBans);
+                    ReportListUpdate.changesNeededSince(changedReports).ifPresent(next -> reportChangesNeededSince = next);
                     showAllReports(reports);
                     // ban colors are only painted when a cell gets a new value
                     reportTableView.refresh();
@@ -2606,6 +2608,7 @@ public class ModerationReportController implements Controller<Region> {
                             return;
                         }
                         lastFullReportLoad = Instant.now();
+                        reportChangesNeededSince = ReportListUpdate.changesNeededSince(allReports).orElse(null);
                         showAllReports(allReports);
                     }))
                     .exceptionally(throwable -> {

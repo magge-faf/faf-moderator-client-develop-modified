@@ -22,16 +22,19 @@ final class ReportListUpdate {
 
     /**
      * Changes are requested from this long before the newest known one. A day costs few extra reports, and covers
-     * changes made while the previous load was running, time zone differences and a wrong PC clock.
+     * changes made while the previous load was running and time zone differences.
      */
     private static final Duration OVERLAP = Duration.ofDays(1);
 
     private ReportListUpdate() {
     }
 
-    /** From when on changes have to be requested. Based on the edit times of the reports, not on when they were loaded. */
-    static Optional<Instant> changesNeededSince(Collection<ModerationReportFX> reports) {
-        return reports.stream()
+    /**
+     * From when on changes have to be requested after these reports were loaded. Only for reports as the server sent
+     * them: one edited here has a time of the PC clock, and a clock that is ahead would hide the changes in between.
+     */
+    static Optional<Instant> changesNeededSince(Collection<ModerationReportFX> loadedReports) {
+        return loadedReports.stream()
                 .map(AbstractEntityFX::getUpdateTime)
                 .filter(Objects::nonNull)
                 .map(OffsetDateTime::toInstant)
