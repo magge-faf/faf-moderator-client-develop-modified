@@ -9,9 +9,11 @@ import com.faforever.moderatorclient.mapstruct.ModerationReportMapper;
 import com.faforever.moderatorclient.ui.domain.ModerationReportFX;
 import com.google.common.collect.ImmutableMap;
 import lombok.extern.slf4j.Slf4j;
+import org.jetbrains.annotations.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -160,20 +162,41 @@ public class ModerationReportService {
 				.collect(Collectors.toList()));
 	}
 
+	/** Every report created or changed at or after the given time. */
+	public CompletableFuture<List<ModerationReportFX>> getReportsChangedSince(Instant since, int pageSize) {
+		return CompletableFuture.supplyAsync(() -> {
+			long start = System.nanoTime();
+			List<ModerationReport> changed = new ArrayList<>();
+			List<ModerationReport> current;
+			int page = 1;
+			do {
+				current = fetchPage(page++, pageSize, true, since);
+				changed.addAll(current);
+			} while (current.size() == pageSize);
+			log.info("Loaded {} reports changed since {} in {} ms", changed.size(), since,
+					TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+			return changed.stream().map(moderationReportMapper::map).collect(Collectors.toList());
+		});
+	}
+
 	private List<ModerationReport> fetchPage(int page, int pageSize, boolean oldestFirst) {
+		return fetchPage(page, pageSize, oldestFirst, null);
+	}
+
+	private List<ModerationReport> fetchPage(int page, int pageSize, boolean oldestFirst, @Nullable Instant changedSince) {
 		if (!reportFieldsRejected) {
 			try {
-				return fafApi.getPageWithFields(ModerationReport.class, reportNavigator(oldestFirst), REPORT_FIELDS, pageSize, page);
+				return fafApi.getPageWithFields(ModerationReport.class, reportNavigator(oldestFirst, changedSince), REPORT_FIELDS, pageSize, page);
 			} catch (HttpClientErrorException.BadRequest e) {
 				log.warn("The API rejected the reduced report fields, loading full reports instead", e);
 				reportFieldsRejected = true;
 			}
 		}
-		return fafApi.getPage(ModerationReport.class, reportNavigator(oldestFirst), pageSize, page, ImmutableMap.of());
+		return fafApi.getPage(ModerationReport.class, reportNavigator(oldestFirst, changedSince), pageSize, page, ImmutableMap.of());
 	}
 
-	private static ElideNavigatorOnCollection<ModerationReport> reportNavigator(boolean oldestFirst) {
-		return ElideNavigator.of(ModerationReport.class)
+	private static ElideNavigatorOnCollection<ModerationReport> reportNavigator(boolean oldestFirst, @Nullable Instant changedSince) {
+		ElideNavigatorOnCollection<ModerationReport> navigator = ElideNavigator.of(ModerationReport.class)
 				.collection()
 				.addInclude("reporter")
 				.addInclude("reporter.bans")
@@ -183,5 +206,7 @@ public class ModerationReportService {
 				.addInclude("reportedUsers")
 				.addInclude("reportedUsers.bans")
 				.addSortingRule("id", oldestFirst);
+		return changedSince == null ? navigator
+				: navigator.setFilter(ElideNavigator.qBuilder().instant("updateTime").after(changedSince, false));
 	}
 }

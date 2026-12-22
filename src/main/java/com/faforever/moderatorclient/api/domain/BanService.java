@@ -21,6 +21,7 @@ import org.jetbrains.annotations.NotNull;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -192,6 +193,19 @@ public class BanService {
             log.warn("Could not count the bans on the server, so the loaded list cannot be checked", e);
             return OptionalLong.empty();
         }
+    }
+
+    /** Every ban created, changed or revoked at or after the given time. */
+    public CompletableFuture<List<BanInfoFX>> getBansChangedSince(Instant since) {
+        return CompletableFuture.supplyAsync(() -> fafApi.getAll(BanInfo.class, ElideNavigator.of(BanInfo.class)
+                        .collection()
+                        .setFilter(ElideNavigator.qBuilder().instant("updateTime").after(since, false))
+                        .addInclude("player")
+                        .addInclude("author")
+                        .addInclude("revokeAuthor")
+                        .addSortingRule("id", true)).stream()
+                .map(banInfoMapper::map)
+                .toList());
     }
 
     public BanInfoFX getBanInfoById(String banInfoId) {

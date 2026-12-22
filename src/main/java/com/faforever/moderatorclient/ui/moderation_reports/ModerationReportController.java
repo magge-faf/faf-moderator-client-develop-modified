@@ -2508,6 +2508,10 @@ public class ModerationReportController implements Controller<Region> {
     private static final int ALL_REPORTS_PAGE_SIZE = 1_000;
     /** Kept low on purpose: the API server is shared with every player. */
     private static final int ALL_REPORTS_PARALLEL_REQUESTS = 6;
+    /** After this long a refresh loads everything again, to also notice deleted reports and changed player data. */
+    private static final java.time.Duration FULL_REPORT_LOAD_INTERVAL = java.time.Duration.ofMinutes(30);
+    /** When all reports were last loaded completely. FX thread only. */
+    private Instant lastFullReportLoad;
 
     public void onRefreshInitialReports() {
         synchronized (reportLock) {
@@ -2518,10 +2522,68 @@ public class ModerationReportController implements Controller<Region> {
             isFetchingReport = true;
         }
 
-        int initialPageSize = Integer.parseInt(localPreferences.getTabReports().getInitialReportsLoadingTextField());
-
         activeApiRequests.incrementAndGet();
         long refresh = ++reportRefreshGeneration;
+        Optional<Instant> changesSince = ReportListUpdate.changesNeededSince(cachedReports);
+        boolean fullLoadIsRecent = lastFullReportLoad != null
+                && java.time.Duration.between(lastFullReportLoad, Instant.now()).compareTo(FULL_REPORT_LOAD_INTERVAL) < 0;
+        if (fullLoadIsRecent && changesSince.isPresent()) {
+            loadChangedReports(refresh, changesSince.get());
+        } else {
+            loadAllReports(refresh);
+        }
+    }
+
+    /** Fetches only what changed since the last load. If that fails, everything is loaded instead. */
+    private void loadChangedReports(long refresh, Instant since) {
+        setReportStatsTitle("Stats (loading changes…)");
+        moderationReportService.getReportsChangedSince(since, ALL_REPORTS_PAGE_SIZE)
+                // one after the other: every request clears the cache the mappers share
+                .thenCompose(changedReports -> banService.getBansChangedSince(since).thenAcceptAsync(changedBans -> {
+                    List<ModerationReportFX> reports = ReportListUpdate.merge(cachedReports, changedReports);
+                    ReportListUpdate.applyBans(reports, changedBans);
+                    showAllReports(reports);
+                    // ban colors are only painted when a cell gets a new value
+                    reportTableView.refresh();
+                }, Platform::runLater))
+                .whenComplete((result, throwable) -> {
+                    if (throwable == null) {
+                        finishReportRequest();
+                    } else {
+                        log.warn("Loading the changed reports failed, loading all reports instead", throwable);
+                        Platform.runLater(() -> loadAllReports(refresh));
+                    }
+                });
+    }
+
+    /** Shows the complete list in the table and everything derived from it, keeping the selected report. */
+    private void showAllReports(List<ModerationReportFX> allReports) {
+        ModerationReportFX previousSelection = reportTableView.getSelectionModel().getSelectedItem();
+        String previousSelectionId = previousSelection != null ? previousSelection.getId() : null;
+
+        itemList.clear();
+        itemList.addAll(allReports);
+
+        cachedReports.setAll(allReports);
+        processStatisticsModerator(allReports);
+        showInTableRepeatedOffenders(allReports);
+        totalReportsLoaded.set(allReports.size());
+        setReportStatsTitle("Stats (all loaded)");
+        log.debug("All reports loaded. Total count: {}", allReports.size());
+
+        if (previousSelectionId != null) {
+            allReports.stream()
+                    .filter(r -> previousSelectionId.equals(r.getId()))
+                    .findFirst()
+                    .ifPresent(r -> Platform.runLater(() -> {
+                        reportTableView.getSelectionModel().select(r);
+                        reportTableView.scrollTo(r);
+                    }));
+        }
+    }
+
+    private void loadAllReports(long refresh) {
+        int initialPageSize = Integer.parseInt(localPreferences.getTabReports().getInitialReportsLoadingTextField());
         setReportStatsTitle("Stats (loading…)");
 
         // Step 1: Load initial reports quickly
@@ -2543,28 +2605,8 @@ public class ModerationReportController implements Controller<Region> {
                         if (refresh != reportRefreshGeneration) {
                             return;
                         }
-                        ModerationReportFX previousSelection = reportTableView.getSelectionModel().getSelectedItem();
-                        String previousSelectionId = previousSelection != null ? previousSelection.getId() : null;
-
-                        itemList.clear();
-                        itemList.addAll(allReports);
-
-                        cachedReports.setAll(allReports);
-                        processStatisticsModerator(allReports);
-                        showInTableRepeatedOffenders(allReports);
-                        totalReportsLoaded.set(allReports.size());
-                        setReportStatsTitle("Stats (all loaded)");
-                        log.debug("All reports loaded. Total count: {}", allReports.size());
-
-                        if (previousSelectionId != null) {
-                            allReports.stream()
-                                    .filter(r -> previousSelectionId.equals(r.getId()))
-                                    .findFirst()
-                                    .ifPresent(r -> Platform.runLater(() -> {
-                                        reportTableView.getSelectionModel().select(r);
-                                        reportTableView.scrollTo(r);
-                                    }));
-                        }
+                        lastFullReportLoad = Instant.now();
+                        showAllReports(allReports);
                     }))
                     .exceptionally(throwable -> {
                         log.error("Error loading all reports", throwable);
