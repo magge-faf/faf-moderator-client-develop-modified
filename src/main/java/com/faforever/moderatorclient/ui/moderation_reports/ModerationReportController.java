@@ -2881,6 +2881,11 @@ public class ModerationReportController implements Controller<Region> {
     private record FormattedModeratorEvent(long timeMillis, String source, String message) {
     }
 
+    private static final Pattern SELF_DESTRUCTED_PATTERN = Pattern.compile("Self-destructed (\\d+) units");
+    private static final Pattern FOCUS_ARMY_CON_EXECUTE_PATTERN =
+            Pattern.compile("focus army from (\\d+) to (\\d+) via ConExecute");
+    private static final Pattern FOCUS_ARMY_PATTERN = Pattern.compile("focus army from (\\d+) to (\\d+)");
+
     /** The replay's moderator events with the Reports-settings filters applied and army numbers named. */
     private List<FormattedModeratorEvent> formatModeratorEvents(List<ModeratorEvent> moderatorEvents,
                                                                  Map<Integer, PlayerInfo> playerInfoMap) {
@@ -2924,8 +2929,7 @@ public class ModerationReportController implements Controller<Region> {
                         if (!selfDestructionFilter) {
                             filterOut = true;
                         } else {
-                            Pattern pattern = Pattern.compile("Self-destructed (\\d+) units");
-                            Matcher matcher = pattern.matcher(message);
+                            Matcher matcher = SELF_DESTRUCTED_PATTERN.matcher(message);
                             if (matcher.find()) {
                                 int unitsDestroyed = Integer.parseInt(matcher.group(1));
                                 if (unitsDestroyed < thresholdToShowSelfDestructionUnitsEvent) {
@@ -2944,8 +2948,7 @@ public class ModerationReportController implements Controller<Region> {
                     String formattedMessage = event.message();
                     if (formattedMessage.contains("focus army from")) {
                         if (formattedMessage.contains("via ConExecute")) {
-                            Pattern pattern = Pattern.compile("focus army from (\\d+) to (\\d+) via ConExecute");
-                            Matcher matcher = pattern.matcher(formattedMessage);
+                            Matcher matcher = FOCUS_ARMY_CON_EXECUTE_PATTERN.matcher(formattedMessage);
                             if (matcher.find()) {
                                 int fromArmy = Integer.parseInt(matcher.group(1));
                                 int toArmy = Integer.parseInt(matcher.group(2));
@@ -2960,8 +2963,7 @@ public class ModerationReportController implements Controller<Region> {
                                 );
                             }
                         } else {
-                            Pattern pattern = Pattern.compile("focus army from (\\d+) to (\\d+)");
-                            Matcher matcher = pattern.matcher(formattedMessage);
+                            Matcher matcher = FOCUS_ARMY_PATTERN.matcher(formattedMessage);
                             if (matcher.find()) {
                                 int fromArmy = Integer.parseInt(matcher.group(1));
                                 int toArmy = Integer.parseInt(matcher.group(2));
@@ -3241,9 +3243,10 @@ public class ModerationReportController implements Controller<Region> {
                 String replayReporterName = replayNameOf(report.getReporter(), replayNamesByUserId, reporterName);
 
                 List<ModeratorEvent> moderatorEvents = replayDataParser.getModeratorEvents();
+                Map<java.time.Duration, List<ModeratorEvent>> textMarkerEvents = textMarkerEventsByTime(moderatorEvents);
                 // chat joins the in-game event list, so the player filter there shows what a player said too
                 List<ReplayPausePointService.TimelineEvent> chatEvents = replayDataParser.getChatMessages().stream()
-                        .filter(message -> !isDuplicateTextMarkerChatMessage(message, moderatorEvents))
+                        .filter(message -> !isDuplicateTextMarkerChatMessage(message, textMarkerEvents))
                         .filter(message -> message.getTime() != null && message.getTime().toMillis() >= 0)
                         .map(message -> new ReplayPausePointService.TimelineEvent(
                                 (int) (message.getTime().toMillis() / 1000), message.getSender(),
@@ -3881,8 +3884,9 @@ public class ModerationReportController implements Controller<Region> {
                     event.playerNameFromCommandSource() == null ? "Unknown" : event.playerNameFromCommandSource(),
                     event.message(), null));
         }
+        Map<java.time.Duration, List<ModeratorEvent>> textMarkerEvents = textMarkerEventsByTime(parser.getModeratorEvents());
         for (ChatMessage message : parser.getChatMessages()) {
-            if (isDuplicateTextMarkerChatMessage(message, parser.getModeratorEvents())) {
+            if (isDuplicateTextMarkerChatMessage(message, textMarkerEvents)) {
                 continue;
             }
             if (!localPreferences.getTabReports().isShowNotifyChatMessages()
@@ -4019,10 +4023,16 @@ public class ModerationReportController implements Controller<Region> {
                 || normalized.contains("xsl0001") || normalized.contains("xnl0001");
     }
 
-    private static boolean isDuplicateTextMarkerChatMessage(ChatMessage chatMessage, List<ModeratorEvent> moderatorEvents) {
+    /** The events that placed a text marker, by game time, for {@link #isDuplicateTextMarkerChatMessage}. */
+    static Map<java.time.Duration, List<ModeratorEvent>> textMarkerEventsByTime(List<ModeratorEvent> moderatorEvents) {
         return moderatorEvents.stream()
                 .filter(event -> event.message() != null && event.message().contains("Created a marker with the text"))
-                .filter(event -> event.time().equals(chatMessage.getTime()))
+                .collect(Collectors.groupingBy(ModeratorEvent::time));
+    }
+
+    static boolean isDuplicateTextMarkerChatMessage(ChatMessage chatMessage,
+                                                    Map<java.time.Duration, List<ModeratorEvent>> textMarkerEventsByTime) {
+        return textMarkerEventsByTime.getOrDefault(chatMessage.getTime(), List.of()).stream()
                 .anyMatch(event -> event.playerNameFromCommandSource() == null
                         || chatMessage.getSender() == null
                         || event.playerNameFromCommandSource().equalsIgnoreCase(chatMessage.getSender()));
@@ -4880,8 +4890,9 @@ public class ModerationReportController implements Controller<Region> {
     }
 
     private String generateChatLog(ReplayDataParser replayDataParser) {
+        Map<java.time.Duration, List<ModeratorEvent>> textMarkerEvents = textMarkerEventsByTime(replayDataParser.getModeratorEvents());
         return replayDataParser.getChatMessages().stream()
-                .filter(message -> !isDuplicateTextMarkerChatMessage(message, replayDataParser.getModeratorEvents()))
+                .filter(message -> !isDuplicateTextMarkerChatMessage(message, textMarkerEvents))
                 .map(this::formatChatMessage)
                 .collect(Collectors.joining("\n"));
     }
@@ -5098,15 +5109,16 @@ public class ModerationReportController implements Controller<Region> {
         return filteredChatLog.toString();
     }
 
+    private static final Pattern NOTIFY_CHAT_MESSAGE_PATTERN = Pattern.compile(
+            "(?i)(?:can you )?give me (?:some )?(?:mass|energy)|give me one engineer|"
+                    + "(?:→|to) notify:|(?:→|to) allies: sent (?:mass|energy)|sent (?:mass|energy) [0-9]|"
+                    + "starting tech [123].*(?:upgrade|cancelled)|t[123] done!");
+
     private static boolean isNotifyChatMessage(String message) {
         if (message == null) {
             return false;
         }
-        return Pattern.compile("(?i)(?:can you )?give me (?:some )?(?:mass|energy)|give me one engineer|"
-                        + "(?:→|to) notify:|(?:→|to) allies: sent (?:mass|energy)|sent (?:mass|energy) [0-9]|"
-                        + "starting tech [123].*(?:upgrade|cancelled)|t[123] done!")
-                .matcher(message)
-                .find();
+        return NOTIFY_CHAT_MESSAGE_PATTERN.matcher(message).find();
     }
 
     public void onCreateReportForumReporterButton() throws IOException {
