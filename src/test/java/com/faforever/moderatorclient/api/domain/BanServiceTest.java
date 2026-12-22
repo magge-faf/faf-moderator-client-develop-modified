@@ -131,11 +131,12 @@ class BanServiceTest {
     }
 
     @Test
-    void loadsBansWhenTheServerCannotCountThem() {
+    void uncountedBansAreShownButNotHandedToTheSync() {
         serveBans(13, 13);
         when(fafApi.count(any())).thenThrow(new IllegalStateException("no totals"));
 
-        assertEquals(13, instance.getCompleteBans().join().size());
+        assertEquals(13, instance.getLatestBans().join().size());
+        assertThrows(CompletionException.class, () -> instance.getCompleteBans().join());
     }
 
     private void serveBans(int served, int counted) {

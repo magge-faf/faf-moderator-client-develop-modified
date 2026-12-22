@@ -1545,13 +1545,19 @@ public class UserManagementController implements Controller<SplitPane> {
         temporaryBanProgressLabel.setText("Fetching temporary bans...");
 
         bansController.syncTempBannedUsersJson(() -> {
-            Platform.runLater(() -> {
-                int count = bansController.loadExistingBannedUserIds(bansController.PATH_TEMP_BANNED_USERS_JSON).size();
-                checkTemporaryBansButton.setText("Check Temporary Bans: " + count);
-                checkTemporaryBansButton.setDisable(false);
-                processBannedUsers(bansController.PATH_TEMP_BANNED_USERS_JSON, temporaryBanProgressLabel, "temporary ban", keepTable);
-            });
+            showTemporaryBanCount();
+            processBannedUsers(bansController.PATH_TEMP_BANNED_USERS_JSON, temporaryBanProgressLabel, "temporary ban", keepTable);
+        }, () -> {
+            // The saved list may be outdated, and checking it would look like a check of the current bans.
+            showTemporaryBanCount();
+            temporaryBanProgressLabel.setText("Could not sync the temporary bans, nothing was checked. See the log.");
         });
+    }
+
+    private void showTemporaryBanCount() {
+        int count = bansController.loadExistingBannedUserIds(bansController.PATH_TEMP_BANNED_USERS_JSON).size();
+        checkTemporaryBansButton.setText("Check Temporary Bans: " + count);
+        checkTemporaryBansButton.setDisable(false);
     }
 
     public void handleCheckSmurfManagementAccounts() {

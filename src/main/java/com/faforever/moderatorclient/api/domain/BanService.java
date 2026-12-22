@@ -144,7 +144,10 @@ public class BanService {
         return CompletableFuture.supplyAsync(() -> loadAllBans(false));
     }
 
-    /** Every ban, newest first. Fails rather than return an incomplete list, for callers that act on missing bans. */
+    /**
+     * Every ban, newest first. Fails when bans are missing or the server gave no total to check against, for callers
+     * that act on missing bans.
+     */
     public CompletableFuture<List<BanInfoFX>> getCompleteBans() {
         return CompletableFuture.supplyAsync(() -> loadAllBans(true));
     }
@@ -152,6 +155,9 @@ public class BanService {
     private List<BanInfoFX> loadAllBans(boolean failIfIncomplete) {
         // Counted first: a ban added during the load may only make the list longer than expected.
         OptionalLong expected = countBans();
+        if (failIfIncomplete && expected.isEmpty()) {
+            throw new IllegalStateException("The server gave no total number of bans, so missing bans would go unnoticed");
+        }
         List<BanInfoFX> allBanInfos = new ArrayList<>();
         int pageSize = environmentProperties.getMaxPageSizeBans();
         int currentPage = 1;

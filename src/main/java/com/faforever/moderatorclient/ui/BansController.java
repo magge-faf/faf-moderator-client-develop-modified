@@ -173,19 +173,20 @@ public class BansController implements Controller<HBox> {
     }
 
     public void syncPermBannedUsersJson() {
-        startSyncTask(PATH_PERM_BANNED_USERS_JSON, BanDurationType.PERMANENT, null);
+        startSyncTask(PATH_PERM_BANNED_USERS_JSON, BanDurationType.PERMANENT, null, null);
     }
 
     public void syncTempBannedUsersJson() {
-        syncTempBannedUsersJson(null);
+        syncTempBannedUsersJson(null, null);
     }
 
-    public void syncTempBannedUsersJson(Runnable onComplete) {
-        startSyncTask(PATH_TEMP_BANNED_USERS_JSON, BanDurationType.TEMPORARY, onComplete);
+    /** Runs one of the two on the FX thread; after a failure the saved list may be outdated. */
+    public void syncTempBannedUsersJson(Runnable onSynced, Runnable onFailed) {
+        startSyncTask(PATH_TEMP_BANNED_USERS_JSON, BanDurationType.TEMPORARY, onSynced, onFailed);
     }
 
     @SuppressWarnings("unchecked")
-    private void startSyncTask(Path destinationPath, BanDurationType banDurationType, Runnable onComplete) {
+    private void startSyncTask(Path destinationPath, BanDurationType banDurationType, Runnable onSynced, Runnable onFailed) {
         BansController thisController = this;
 
         Task<Boolean> syncTask = new Task<>() {
@@ -261,12 +262,12 @@ public class BansController implements Controller<HBox> {
 
         syncTask.setOnSucceeded(workerStateEvent -> {
             log.info("Successfully synced {} banned users.", banDurationType.toString().toLowerCase());
-            if (onComplete != null) onComplete.run();
+            if (onSynced != null) onSynced.run();
         });
 
         syncTask.setOnFailed(workerStateEvent -> {
             log.error("Failed to sync {} banned users.", banDurationType.toString().toLowerCase(), syncTask.getException());
-            if (onComplete != null) onComplete.run();
+            if (onFailed != null) onFailed.run();
         });
 
         BACKGROUND_EXECUTOR.submit(syncTask);
