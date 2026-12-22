@@ -1344,6 +1344,7 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     private void clearUserSearchResults() {
+        waitingSmurfVillageRows.clear();
         users.clear();
         leanPlayerIds.clear();
         leanLoadsInFlight.clear();
@@ -1912,6 +1913,9 @@ public class UserManagementController implements Controller<SplitPane> {
     private final Set<String> leanLoadsInFlight = new HashSet<>();
     /** Lean rows whose full fetch just failed; shown once as they are, then retried on the next selection. */
     private final Set<String> leanLoadFailed = new HashSet<>();
+    /** Smurf Village results not in the user table yet. FX thread only. */
+    private final List<PlayerFX> waitingSmurfVillageRows = new ArrayList<>();
+    private final PauseTransition smurfVillageRowsDelay = new PauseTransition(javafx.util.Duration.millis(250));
 
     void setStatusWorking() {
         statusLabelSmurfVillageLookup.setStyle("-fx-background-color: orange; -fx-text-fill: black; -fx-background-radius: 1;");
@@ -1932,11 +1936,24 @@ public class UserManagementController implements Controller<SplitPane> {
     private void addPlayerDirectlyToTable(PlayerFX player) {
         if (player == null) return;
         Platform.runLater(() -> {
-            if (users.stream().noneMatch(u -> u.getId().equals(player.getId()))) {
-                leanPlayerIds.add(player.getId());
-                users.add(player);
+            waitingSmurfVillageRows.add(player);
+            if (smurfVillageRowsDelay.getStatus() != Animation.Status.RUNNING) {
+                smurfVillageRowsDelay.setOnFinished(event -> addWaitingSmurfVillageRows());
+                smurfVillageRowsDelay.playFromStart();
             }
         });
+    }
+
+    /** Adds the waiting rows in one step, because every change of the table measures all its rows again. */
+    private void addWaitingSmurfVillageRows() {
+        Set<String> listedIds = users.stream().map(PlayerFX::getId).collect(Collectors.toSet());
+        List<PlayerFX> added = waitingSmurfVillageRows.stream().filter(player -> listedIds.add(player.getId())).toList();
+        waitingSmurfVillageRows.clear();
+        if (added.isEmpty()) {
+            return;
+        }
+        added.forEach(player -> leanPlayerIds.add(player.getId()));
+        users.addAll(added);
     }
 
     /**
