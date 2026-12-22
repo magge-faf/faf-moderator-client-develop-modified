@@ -2399,7 +2399,9 @@ public class ModerationReportController implements Controller<Region> {
         ViewHelper.buildModerationReportTableView(reportTableView, sortedItemList, this::showChatLog, userService, uiService, localPreferences);
         refreshReportTableRoleHeaderColors();
         statusChoiceBox.getSelectionModel().selectedItemProperty().addListener(observable -> renewFilter());
-        playerNameFilterTextField.textProperty().addListener(observable -> renewFilter());
+        PauseTransition typingPause = new PauseTransition(Duration.millis(200));
+        typingPause.setOnFinished(event -> renewFilter());
+        playerNameFilterTextField.textProperty().addListener(observable -> typingPause.playFromStart());
     }
 
     private void refreshReportTableRoleHeaderColors() {
@@ -2446,10 +2448,11 @@ public class ModerationReportController implements Controller<Region> {
     private void renewFilter() {
         Platform.runLater(() -> {
             log.debug("Updating filtered item list in UI thread...");
+            // Read the inputs once here: the predicate runs for every loaded report.
+            String filterText = playerNameFilterTextField.getText().toLowerCase();
+            Optional<String> reportIdFilter = extractReportId(filterText);
+            ChooseableStatus selectedItem = statusChoiceBox.getSelectionModel().getSelectedItem();
             filteredItemList.setPredicate(moderationReportFx -> {
-                String filterText = playerNameFilterTextField.getText().toLowerCase();
-                Optional<String> reportIdFilter = extractReportId(filterText);
-
                 if (reportIdFilter.isPresent()) {
                     if (!moderationReportFx.getId().toLowerCase().contains(reportIdFilter.get())) {
                         return false;
@@ -2463,7 +2466,6 @@ public class ModerationReportController implements Controller<Region> {
                     }
                 }
 
-                ChooseableStatus selectedItem = statusChoiceBox.getSelectionModel().getSelectedItem();
                 if (selectedItem == ChooseableStatus.AWAITING_PROCESSING) {
                     ModerationReportStatus status = moderationReportFx.getReportStatus();
                     return status == ModerationReportStatus.AWAITING || status == ModerationReportStatus.PROCESSING;
@@ -2475,10 +2477,11 @@ public class ModerationReportController implements Controller<Region> {
         });
     }
 
+    private static final Pattern REPORT_ID_FILTER_PATTERN = Pattern.compile("rid(\\w+)");
+
     private Optional<String> extractReportId(String filterText) {
         // Extract report ID from a text if it starts with "rid" for searching
-        Pattern pattern = Pattern.compile("rid(\\w+)");
-        Matcher matcher = pattern.matcher(filterText);
+        Matcher matcher = REPORT_ID_FILTER_PATTERN.matcher(filterText);
         if (matcher.find()) {
             return Optional.of(matcher.group(1));
         }
