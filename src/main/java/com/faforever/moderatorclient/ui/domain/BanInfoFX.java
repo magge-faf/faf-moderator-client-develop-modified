@@ -17,12 +17,13 @@ public class BanInfoFX extends AbstractEntityFX {
     private final StringProperty reason;
     private final ObjectProperty<OffsetDateTime> expiresAt;
     private final ObjectProperty<BanLevel> level;
-    private final ObjectProperty<BanDurationType> duration;
-    private final ObjectProperty<BanStatus> banStatus;
     private final StringProperty revokeReason;
     private final ObjectProperty<PlayerFX> revokeAuthor;
     private final ObjectProperty<OffsetDateTime> revokeTime;
     private final ObjectProperty<ModerationReportFX> moderationReport;
+    // Bindings are costly and only needed by bans shown in a table, so they are created on first use.
+    private ObjectProperty<BanDurationType> duration;
+    private ObjectProperty<BanStatus> banStatus;
 
     public BanInfoFX() {
         player = new SimpleObjectProperty<>();
@@ -35,25 +36,6 @@ public class BanInfoFX extends AbstractEntityFX {
         revokeReason = new SimpleStringProperty();
         revokeTime = new SimpleObjectProperty<>();
 
-        duration = new SimpleObjectProperty<>();
-        duration.bind(Bindings.createObjectBinding(() -> expiresAt.get() == null ? BanDurationType.PERMANENT : BanDurationType.TEMPORARY, expiresAt));
-
-        banStatus = new SimpleObjectProperty<>();
-        banStatus.bind(
-                Bindings.createObjectBinding(() -> {
-                            if (getRevokeTime() != null && getRevokeTime().isBefore(OffsetDateTime.now())) {
-                                return BanStatus.DISABLED;
-                            }
-                            if (getDuration() == BanDurationType.PERMANENT) {
-                                return BanStatus.BANNED;
-                            }
-                            OffsetDateTime expires = getExpiresAt();
-                            return expires != null && expires.isAfter(OffsetDateTime.now())
-                                    ? BanStatus.BANNED
-                                    : BanStatus.EXPIRED;
-                        },
-                        revokeTime, duration, expiresAt)
-        );
         moderationReport = new SimpleObjectProperty<>();
     }
 
@@ -123,18 +105,31 @@ public class BanInfoFX extends AbstractEntityFX {
     }
 
     public BanDurationType getDuration() {
-        return duration.get();
+        return getExpiresAt() == null ? BanDurationType.PERMANENT : BanDurationType.TEMPORARY;
     }
 
-    public ObjectProperty<BanDurationType> durationProperty() {
+    public synchronized ObjectProperty<BanDurationType> durationProperty() {
+        if (duration == null) {
+            duration = new SimpleObjectProperty<>();
+            duration.bind(Bindings.createObjectBinding(this::getDuration, expiresAt));
+        }
         return duration;
     }
 
     public BanStatus getBanStatus() {
-        return banStatus.get();
+        OffsetDateTime now = OffsetDateTime.now();
+        if (getRevokeTime() != null && getRevokeTime().isBefore(now)) {
+            return BanStatus.DISABLED;
+        }
+        OffsetDateTime expires = getExpiresAt();
+        return expires == null || expires.isAfter(now) ? BanStatus.BANNED : BanStatus.EXPIRED;
     }
 
-    public ObjectProperty<BanStatus> banStatusProperty() {
+    public synchronized ObjectProperty<BanStatus> banStatusProperty() {
+        if (banStatus == null) {
+            banStatus = new SimpleObjectProperty<>();
+            banStatus.bind(Bindings.createObjectBinding(this::getBanStatus, revokeTime, expiresAt));
+        }
         return banStatus;
     }
 
