@@ -38,12 +38,12 @@ final class MapModePerformance {
     /**
      * One decided game seen from the player: a skill s wins it with probability Phi((s + offset) / spread).
      *
-     * @param expected     win chance with the player's rating before the game
-     * @param ownDeviation the player's rating deviation before the game
-     * @param allies       other players on the same team, id to login
-     * @param opponents    players on the other team, id to login
+     * @param expected        win chance with the player's rating before the game
+     * @param othersDeviation average rating deviation of the other players before the game
+     * @param allies          other players on the same team, id to login
+     * @param opponents       players on the other team, id to login
      */
-    record SkillGame(boolean won, double offset, double spread, double expected, double ownDeviation,
+    record SkillGame(boolean won, double offset, double spread, double expected, double othersDeviation,
                      Map<String, String> allies, Map<String, String> opponents) {
         double winChance(double skill) {
             return GameHistoryPatterns.normalCdf((skill + offset) / spread);
@@ -68,6 +68,7 @@ final class MapModePerformance {
         if (won == null || self == null || !hasTwoSides(players)) return Optional.empty();
         double offset = 0;
         double variance = 0;
+        double deviations = 0;
         Map<String, String> allies = new LinkedHashMap<>();
         Map<String, String> opponents = new LinkedHashMap<>();
         for (Participant p : players) {
@@ -77,6 +78,7 @@ final class MapModePerformance {
             boolean ally = isAlly(self, p);
             offset += ally ? rating.mean() : -rating.mean();
             variance += rating.deviation() * rating.deviation();
+            deviations += rating.deviation();
             if (p.playerId() != null) (ally ? allies : opponents).put(p.playerId(), p.login());
         }
         double beta = GameHistoryPatterns.TRUESKILL_BETA;
@@ -86,7 +88,7 @@ final class MapModePerformance {
         double expected = GameHistoryPatterns.normalCdf(
                 (own.mean() + offset) / Math.sqrt(performanceVariance + variance + ownVariance));
         return Optional.of(new SkillGame(won, offset, Math.sqrt(performanceVariance + variance), expected,
-                own.deviation(), allies, opponents));
+                deviations / (players.size() - 1), allies, opponents));
     }
 
     /** Team sizes, the player's first, such as "4v4"; {@link #OTHER_MODE} when the game has not exactly two sides. */
@@ -120,7 +122,8 @@ final class MapModePerformance {
         return players.stream().map(Participant::team).distinct().count() == 2;
     }
 
-    enum Bound { ESTIMATE, AT_LEAST, AT_MOST }
+    /** {@code UNAVAILABLE}: the skill lies outside the searched range, for example after only hopelessly one-sided games. */
+    enum Bound { ESTIMATE, AT_LEAST, AT_MOST, UNAVAILABLE }
 
     /**
      * Skill (TrueSkill mean) that explains the results. With only wins or only losses there is just a 95% bound.
@@ -143,13 +146,14 @@ final class MapModePerformance {
         if (games.size() < MIN_GAMES) return new Performance(games.size(), wins, expected, Double.NaN, Double.NaN, Bound.ESTIMATE);
         if (wins == games.size()) {
             double skill = solve(s -> games.stream().mapToDouble(g -> Math.log(g.winChance(s))).sum(), Math.log(0.05));
-            return new Performance(games.size(), wins, expected, skill, 0, Bound.AT_LEAST);
+            return new Performance(games.size(), wins, expected, skill, 0, Double.isNaN(skill) ? Bound.UNAVAILABLE : Bound.AT_LEAST);
         }
         if (wins == 0) {
             double skill = solve(s -> -games.stream().mapToDouble(g -> Math.log(1 - g.winChance(s))).sum(), -Math.log(0.05));
-            return new Performance(games.size(), wins, expected, skill, 0, Bound.AT_MOST);
+            return new Performance(games.size(), wins, expected, skill, 0, Double.isNaN(skill) ? Bound.UNAVAILABLE : Bound.AT_MOST);
         }
         double skill = solve(s -> games.stream().mapToDouble(g -> g.winChance(s)).sum(), wins);
+        if (Double.isNaN(skill)) return new Performance(games.size(), wins, expected, skill, 0, Bound.UNAVAILABLE);
         double variance = 0;
         double slope = 0;
         for (SkillGame g : games) {
@@ -161,8 +165,9 @@ final class MapModePerformance {
         return new Performance(games.size(), wins, expected, skill, INTERVAL * Math.sqrt(variance) / slope, Bound.ESTIMATE);
     }
 
-    /** Skill at which the rising function reaches the target. */
+    /** Skill at which the rising function reaches the target, NaN when that is outside the searched range. */
     private static double solve(DoubleUnaryOperator rising, double target) {
+        if (rising.applyAsDouble(MIN_SKILL) > target || rising.applyAsDouble(MAX_SKILL) < target) return Double.NaN;
         double low = MIN_SKILL;
         double high = MAX_SKILL;
         for (int i = 0; i < 40; i++) {
@@ -189,32 +194,28 @@ final class MapModePerformance {
     }
 
     /**
-     * Groups the games by context. Games before the first game of the period count as "before"; with an empty period
-     * there is no split. Biggest rating change in the period first, then most games.
+     * Groups the games by context and splits them at the period; games that are neither in nor before it only count
+     * in the totals. Biggest rating change in the period first, then most games.
      *
-     * @param chronological oldest game first
+     * @param beforePeriod whether a game was played before the period's first game, on any leaderboard
      */
-    static <T> List<ContextRow<T>> contextRows(List<ContextGame<T>> chronological, Predicate<T> inPeriod) {
+    static <T> List<ContextRow<T>> contextRows(List<ContextGame<T>> games, Predicate<T> inPeriod, Predicate<T> beforePeriod) {
         Map<String, List<ContextGame<T>>> all = new LinkedHashMap<>();
         Map<String, List<ContextGame<T>>> before = new HashMap<>();
         Map<String, List<ContextGame<T>>> during = new HashMap<>();
-        boolean periodStarted = false;
-        boolean hasPeriod = chronological.stream().anyMatch(g -> inPeriod.test(g.item()));
-        for (ContextGame<T> game : chronological) {
+        for (ContextGame<T> game : games) {
             all.computeIfAbsent(game.context(), k -> new ArrayList<>()).add(game);
-            if (!hasPeriod) continue;
             if (inPeriod.test(game.item())) {
-                periodStarted = true;
                 during.computeIfAbsent(game.context(), k -> new ArrayList<>()).add(game);
-            } else if (!periodStarted) {
+            } else if (beforePeriod.test(game.item())) {
                 before.computeIfAbsent(game.context(), k -> new ArrayList<>()).add(game);
             }
         }
         List<ContextRow<T>> rows = new ArrayList<>();
-        all.forEach((context, games) -> {
+        all.forEach((context, played) -> {
             List<ContextGame<T>> earlier = before.getOrDefault(context, List.of());
             List<ContextGame<T>> period = during.getOrDefault(context, List.of());
-            rows.add(new ContextRow<>(context, games, performanceOf(games), performanceOf(earlier), earlier.size(),
+            rows.add(new ContextRow<>(context, played, performanceOf(played), performanceOf(earlier), earlier.size(),
                     performanceOf(period), period.size(), period.stream().mapToInt(ContextGame::ratingChange).sum()));
         });
         rows.sort(Comparator.comparingInt((ContextRow<T> r) -> Math.abs(r.periodRatingChange())).reversed()

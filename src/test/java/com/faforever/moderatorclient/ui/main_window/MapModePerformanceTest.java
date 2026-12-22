@@ -117,7 +117,7 @@ class MapModePerformanceTest {
         history.addAll(games("p-new", "Dual Gap", 6, 20, -30));
         history.addAll(games("later", "Dual Gap", 10, 20, 5));
 
-        var rows = MapModePerformance.contextRows(history, item -> item.startsWith("p-"));
+        var rows = MapModePerformance.contextRows(history, item -> item.startsWith("p-"), item -> item.startsWith("old"));
 
         assertEquals(List.of("Dual Gap", "Setons"), rows.stream().map(r -> r.context()).toList());
         var fresh = rows.get(0);
@@ -135,10 +135,50 @@ class MapModePerformanceTest {
 
     @Test
     void anEmptyPeriodHasNoBeforeSplit() {
-        var rows = MapModePerformance.contextRows(games("g", "Setons", 10, 30, 0), item -> false);
+        var rows = MapModePerformance.contextRows(games("g", "Setons", 10, 30, 0), item -> false, item -> false);
 
         assertEquals(0, rows.getFirst().gamesBefore());
         assertTrue(MapModePerformance.changeOnSameContexts(rows).isEmpty());
+    }
+
+    @Test
+    void gamesInsideThePeriodSpanButNotPartOfItAreNotBefore() {
+        List<ContextGame<String>> history = new ArrayList<>(games("old", "Setons", 10, 20, 0));
+        history.addAll(games("between", "Setons", 5, 10, 0));
+        history.addAll(games("p-", "Setons", 5, 10, -10));
+
+        var row = MapModePerformance.contextRows(history, item -> item.startsWith("p-"), item -> item.startsWith("old"))
+                .getFirst();
+
+        assertEquals(20, row.gamesBefore());
+        assertEquals(10, row.gamesDuring());
+        assertEquals(40, row.games().size());
+    }
+
+    @Test
+    void aSkillOutsideTheSearchedRangeIsNotReported() {
+        List<SkillGame> wins = new ArrayList<>();
+        List<SkillGame> mixed = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            wins.add(duel(true, -9000, 1500));
+            mixed.add(duel(i % 2 == 0, -9000, 1500));
+        }
+
+        for (var games : List.of(wins, mixed)) {
+            var performance = MapModePerformance.performance(games);
+            assertEquals(Bound.UNAVAILABLE, performance.bound());
+            assertFalse(performance.comparable());
+        }
+    }
+
+    @Test
+    void theDisplayScaleIgnoresTheOwnDeviation() {
+        Participant uncertain = new Participant("1", "me", "me", 2, null, null, null, Map.of(BOARD, new Rating(1500, 300)));
+
+        var game = MapModePerformance.skillGame(true, List.of(uncertain, player("foe", 3, 1500)), "me", BOARD).orElseThrow();
+
+        assertEquals(80, game.othersDeviation(), 1e-9);
+        assertEquals(duel(true, 1500, 1500).spread(), game.spread(), 1e-9);
     }
 
     @Test

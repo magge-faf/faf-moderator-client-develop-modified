@@ -4333,6 +4333,12 @@ public class UserManagementController implements Controller<SplitPane> {
         return change == null || change.intValue() == 0 ? null : change.intValue() > 0;
     }
 
+    /** True for a recorded win, false for a recorded loss, else null; never guessed from the rating change. */
+    private static Boolean recordedResult(GamePlayerStatsFX g) {
+        return g.getResult() == GameOutcome.VICTORY ? Boolean.TRUE
+                : g.getResult() == GameOutcome.DEFEAT ? Boolean.FALSE : null;
+    }
+
     /** "35%" for ordinary chances, "1 in 4,300,000" for small ones, "2.3e-15" below one in a billion. */
     private static String formatChance(double p) {
         if (p >= 0.01) return String.format("%.0f%%", p * 100);
@@ -4815,7 +4821,8 @@ public class UserManagementController implements Controller<SplitPane> {
         Label summary = new Label();
         summary.setWrapText(true);
         summary.setMinHeight(Region.USE_PREF_SIZE);
-        // Skill is a TrueSkill mean; shown minus three typical deviations so it reads like a displayed rating
+        // Skill is a TrueSkill mean; shown minus three typical deviations of the other players so it reads like a
+        // displayed rating without depending on this player's own rating
         javafx.beans.property.DoubleProperty displayShift = new javafx.beans.property.SimpleDoubleProperty();
         java.util.function.Function<MapModePerformance.Performance, String> skillText =
                 p -> formatPerformance(p, displayShift.get());
@@ -4914,16 +4921,21 @@ public class UserManagementController implements Controller<SplitPane> {
                 String context = byMap.equals(grouping.getValue()) ? map
                         : byMode.equals(grouping.getValue()) ? mode : map + " | " + mode;
                 games.add(new MapModePerformance.ContextGame<>(point.item(), context, point.after() - point.before(),
-                        MapModePerformance.skillGame(wonGame(point.item()), players, player.getId(), leaderboard).orElse(null)));
+                        MapModePerformance.skillGame(recordedResult(point.item()), players, player.getId(), leaderboard).orElse(null)));
             }
             double[] deviations = MapModePerformance.skillGames(games).stream()
-                    .mapToDouble(MapModePerformance.SkillGame::ownDeviation).sorted().toArray();
+                    .mapToDouble(MapModePerformance.SkillGame::othersDeviation).sorted().toArray();
             displayShift.set(deviations.length == 0 ? 0 : 3 * deviations[deviations.length / 2]);
             Set<GamePlayerStatsFX> chosen = periodGames.get();
-            var rows = MapModePerformance.contextRows(games, chosen::contains);
+            // The period can start with a game that is not rated on this leaderboard
+            OffsetDateTime periodStart = chosen.stream().map(UserManagementController::gameTime).filter(Objects::nonNull)
+                    .min(Comparator.naturalOrder()).orElse(null);
+            var rows = MapModePerformance.contextRows(games, chosen::contains, g -> periodStart != null
+                    && gameTime(g) != null && gameTime(g).isBefore(periodStart));
             contextTable.getSelectionModel().clearSelection();
             contextTable.getItems().setAll(rows);
-            summary.setText(mapModeSummary(rows, games.size(), deviations.length, loadedFrom));
+            summary.setText(mapModeSummary(rows, games.size(), deviations.length, loadedFrom,
+                    byMap.equals(grouping.getValue()) ? "maps" : byMode.equals(grouping.getValue()) ? "modes" : "map and mode pairs"));
             refreshCoPlayers.run();
         };
         loadButton.setOnAction(e -> {
@@ -4971,9 +4983,13 @@ public class UserManagementController implements Controller<SplitPane> {
         return content;
     }
 
-    /** Where the period's rating change happened, and whether the player changed on the same maps or modes. */
+    /**
+     * Where the period's rating change happened, and whether the player changed on the same maps or modes.
+     *
+     * @param groups what the rows stand for, such as "maps"; the comparison only rules out switching between those
+     */
     private static String mapModeSummary(List<MapModePerformance.ContextRow<GamePlayerStatsFX>> rows, int games, int usable,
-                                         OffsetDateTime loadedFrom) {
+                                         OffsetDateTime loadedFrom, String groups) {
         StringBuilder text = new StringBuilder(String.format("%,d of %,d games have usable team odds.", usable, games));
         var played = rows.stream().filter(r -> r.gamesDuring() > 0).toList();
         if (played.isEmpty()) return text.append(" The period has no games on this leaderboard.").toString();
@@ -4988,10 +5004,11 @@ public class UserManagementController implements Controller<SplitPane> {
                 fresh.stream().mapToInt(MapModePerformance.ContextRow::periodRatingChange).sum(),
                 fresh.stream().mapToInt(MapModePerformance.ContextRow::gamesDuring).sum()));
         text.append(MapModePerformance.changeOnSameContexts(played)
-                .map(c -> String.format("%nSame rows, period against before (%d compared): %+.0f ± %.0f skill. %s", c.contexts(),
-                        c.value(), c.error(), c.clear() ? "The change also shows on the same rows, so switching alone does not explain it."
-                                : "No clear change on the same rows."))
-                .orElse(String.format("%nSame rows, period against before: too few games in both to compare.")));
+                .map(c -> String.format("%nSame %s, period against before (%d compared): %+.0f ± %.0f skill. %s", groups,
+                        c.contexts(), c.value(), c.error(), c.clear()
+                                ? "The change also shows on the same " + groups + ", so switching " + groups + " alone does not explain it."
+                                : "No clear change on the same " + groups + "."))
+                .orElse(String.format("%nSame %s, period against before: too few games in both to compare.", groups)));
         if (loadedFrom != null) {
             text.append(String.format("%nOnly games since %s are loaded, so familiar maps can look new.",
                     loadedFrom.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))));
@@ -5007,6 +5024,7 @@ public class UserManagementController implements Controller<SplitPane> {
             case ESTIMATE -> String.format("%.0f ± %.0f", rating, p.error());
             case AT_LEAST -> String.format("%.0f or more", rating);
             case AT_MOST -> String.format("%.0f or less", rating);
+            case UNAVAILABLE -> "not available";
         };
     }
 
