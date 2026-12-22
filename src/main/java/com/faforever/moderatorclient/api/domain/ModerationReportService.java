@@ -13,7 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -65,32 +65,36 @@ public class ModerationReportService {
 	 * so a single huge page is slow; several workers fetching smaller pages side by side share that work.
 	 * Any failed page fails the whole load, so an incomplete list is never returned as complete.
 	 *
-	 * @param loadedCountConsumer receives the number of reports fetched so far; called from worker threads
+	 * @param loadedCountConsumer receives the growing number of reports fetched so far, one call at a time, from
+	 *                            worker threads; not called any more once the load has failed
 	 */
 	public CompletableFuture<List<ModerationReportFX>> getAllReportsPaged(int pageSize, int parallelism, IntConsumer loadedCountConsumer) {
 		return CompletableFuture.supplyAsync(() -> {
 			long start = System.nanoTime();
 			Map<Integer, List<ModerationReport>> pages = fetchAllPages(pageSize, parallelism, loadedCountConsumer);
 
-			// A report created during the load moves the rows down, so the last report of one page can come
-			// back as the first of the next one.
-			Map<String, ModerationReport> reportsById = new LinkedHashMap<>();
-			pages.values().forEach(page -> page.forEach(report -> reportsById.putIfAbsent(report.getId(), report)));
-			List<ModerationReportFX> reports = reportsById.values().stream()
+			List<ModerationReportFX> reports = pages.values().stream()
+					.flatMap(List::stream)
 					.map(moderationReportMapper::map)
 					.collect(Collectors.toList());
+			Collections.reverse(reports);
 			log.info("Loaded {} reports with {} requests in {} ms", reports.size(), pages.size(),
 					TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
 			return reports;
 		});
 	}
 
-	/** Every page by its number. Each worker takes the next page as soon as it is free, until one page is not full. */
+	/**
+	 * Every page by its number, oldest report first. Each worker takes the next page as soon as it is free, until
+	 * one page is not full. The order matters: a report created during the load is added at the end, while newest
+	 * first it would move all rows down, and pages read at different times could repeat or miss a report.
+	 */
 	private Map<Integer, List<ModerationReport>> fetchAllPages(int pageSize, int parallelism, IntConsumer loadedCountConsumer) {
 		Map<Integer, List<ModerationReport>> pages = new ConcurrentSkipListMap<>();
 		AtomicInteger nextPage = new AtomicInteger(1);
-		AtomicInteger loadedCount = new AtomicInteger();
 		AtomicBoolean finished = new AtomicBoolean();
+		LoadProgress progress = new LoadProgress(loadedCountConsumer);
+		CompletableFuture<Void> result = new CompletableFuture<>();
 		ExecutorService executor = Executors.newFixedThreadPool(parallelism, runnable -> {
 			Thread thread = new Thread(runnable, "report-page-loader");
 			thread.setDaemon(true);
@@ -104,46 +108,71 @@ public class ModerationReportService {
 					try {
 						while (!finished.get()) {
 							int page = nextPage.getAndIncrement();
-							List<ModerationReport> reports = fetchPage(page, pageSize);
+							List<ModerationReport> reports = fetchPage(page, pageSize, true);
 							pages.put(page, reports);
 							if (reports.size() < pageSize) {
 								finished.set(true);
 							}
-							loadedCountConsumer.accept(loadedCount.addAndGet(reports.size()));
+							progress.add(reports.size());
 						}
-					} catch (RuntimeException e) {
-						// The load has failed: do not spend further requests on it.
+					} catch (Throwable e) {
+						// The load has failed: do not spend further requests on it, nor wait for those still running.
 						finished.set(true);
-						throw e;
+						progress.stop();
+						result.completeExceptionally(e);
 					}
 				}, executor));
 			}
-			CompletableFuture.allOf(workers.toArray(CompletableFuture[]::new)).join();
+			CompletableFuture.allOf(workers.toArray(CompletableFuture[]::new)).thenRun(() -> result.complete(null));
+			result.join();
 			return pages;
 		} finally {
 			executor.shutdown();
 		}
 	}
 
+	/** Counts and reports under one lock, so the reported number never goes down. */
+	private static class LoadProgress {
+		private final IntConsumer consumer;
+		private int loaded;
+		private boolean stopped;
+
+		private LoadProgress(IntConsumer consumer) {
+			this.consumer = consumer;
+		}
+
+		private synchronized void add(int count) {
+			if (!stopped) {
+				loaded += count;
+				consumer.accept(loaded);
+			}
+		}
+
+		private synchronized void stop() {
+			stopped = true;
+		}
+	}
+
+	/** One page of reports, newest first. */
 	public CompletableFuture<List<ModerationReportFX>> getPageOfReports(int page, int pageSize) {
-		return CompletableFuture.supplyAsync(() -> fetchPage(page, pageSize).stream()
+		return CompletableFuture.supplyAsync(() -> fetchPage(page, pageSize, false).stream()
 				.map(moderationReportMapper::map)
 				.collect(Collectors.toList()));
 	}
 
-	private List<ModerationReport> fetchPage(int page, int pageSize) {
+	private List<ModerationReport> fetchPage(int page, int pageSize, boolean oldestFirst) {
 		if (!reportFieldsRejected) {
 			try {
-				return fafApi.getPageWithFields(ModerationReport.class, reportNavigator(), REPORT_FIELDS, pageSize, page);
+				return fafApi.getPageWithFields(ModerationReport.class, reportNavigator(oldestFirst), REPORT_FIELDS, pageSize, page);
 			} catch (HttpClientErrorException.BadRequest e) {
 				log.warn("The API rejected the reduced report fields, loading full reports instead", e);
 				reportFieldsRejected = true;
 			}
 		}
-		return fafApi.getPage(ModerationReport.class, reportNavigator(), pageSize, page, ImmutableMap.of());
+		return fafApi.getPage(ModerationReport.class, reportNavigator(oldestFirst), pageSize, page, ImmutableMap.of());
 	}
 
-	private static ElideNavigatorOnCollection<ModerationReport> reportNavigator() {
+	private static ElideNavigatorOnCollection<ModerationReport> reportNavigator(boolean oldestFirst) {
 		return ElideNavigator.of(ModerationReport.class)
 				.collection()
 				.addInclude("reporter")
@@ -153,6 +182,6 @@ public class ModerationReportService {
 				.addInclude("lastModerator")
 				.addInclude("reportedUsers")
 				.addInclude("reportedUsers.bans")
-				.addSortingRule("id", false);
+				.addSortingRule("id", oldestFirst);
 	}
 }

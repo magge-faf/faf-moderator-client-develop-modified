@@ -5,6 +5,7 @@ import com.faforever.commons.api.dto.Game;
 import com.faforever.commons.api.dto.MapVersion;
 import com.faforever.commons.api.dto.ModerationReport;
 import com.faforever.commons.api.dto.Player;
+import com.faforever.commons.api.elide.ElideNavigatorOnCollection;
 import com.faforever.moderatorclient.api.FafApiCommunicationService;
 import com.faforever.moderatorclient.mapstruct.ModerationReportMapper;
 import com.faforever.moderatorclient.ui.domain.ModerationReportFX;
@@ -15,12 +16,17 @@ import org.springframework.http.HttpStatus;
 import org.springframework.util.ReflectionUtils;
 import org.springframework.web.client.HttpClientErrorException;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 
@@ -42,6 +48,7 @@ class ModerationReportServiceTest {
     private final ModerationReportMapper mapper = mock();
     private final FafApiCommunicationService fafApi = mock();
     private final AtomicInteger requests = new AtomicInteger();
+    private final AtomicReference<String> lastRoute = new AtomicReference<>();
     private ModerationReportService instance;
 
     @BeforeEach
@@ -56,7 +63,7 @@ class ModerationReportServiceTest {
 
     @Test
     void returnsEveryReportOnceNewestFirst() {
-        servePages(page -> reports(95, page, 0));
+        servePages(page -> reports(95, page));
         AtomicInteger highestProgress = new AtomicInteger();
 
         List<ModerationReportFX> result = instance.getAllReportsPaged(PAGE_SIZE, 4,
@@ -69,17 +76,76 @@ class ModerationReportServiceTest {
 
     @Test
     void stopsWhenTheLastPageIsExactlyFull() {
-        servePages(page -> reports(40, page, 0));
+        servePages(page -> reports(40, page));
 
         assertEquals(idsDownFrom(40), ids(instance.getAllReportsPaged(PAGE_SIZE, 4, loaded -> {}).join()));
     }
 
     @Test
-    void dropsTheRepeatedRowWhenAReportArrivesDuringTheLoad() {
-        // From page 2 on, the rows have moved down by one.
-        servePages(page -> reports(35, page, page == 1 ? 0 : 1));
+    void reportsArrivingDuringTheLoadNeitherRepeatNorHideOthers() {
+        // Page 1 is answered last, after two more reports have arrived.
+        CountDownLatch laterPagesRead = new CountDownLatch(3);
+        servePages(page -> {
+            if (page == 1) {
+                await(laterPagesRead);
+                return reports(37, page);
+            }
+            List<ModerationReport> reports = reports(35, page);
+            laterPagesRead.countDown();
+            return reports;
+        });
 
-        assertEquals(idsDownFrom(35), ids(instance.getAllReportsPaged(PAGE_SIZE, 2, loaded -> {}).join()));
+        assertEquals(idsDownFrom(35), ids(instance.getAllReportsPaged(PAGE_SIZE, 4, loaded -> {}).join()));
+    }
+
+    @Test
+    void readsAllReportsOldestFirstButTheQuickPageNewestFirst() {
+        servePages(page -> reports(5, page));
+
+        instance.getAllReportsPaged(PAGE_SIZE, 1, loaded -> {}).join();
+        assertTrue(lastRoute.get().contains("sort=id"), lastRoute.get());
+        instance.getPageOfReports(1, PAGE_SIZE).join();
+        assertTrue(lastRoute.get().contains("sort=-id"), lastRoute.get());
+    }
+
+    @Test
+    void reportedProgressNeverGoesDown() {
+        servePages(page -> reports(500, page));
+        List<Integer> progress = Collections.synchronizedList(new ArrayList<>());
+
+        instance.getAllReportsPaged(PAGE_SIZE, 6, progress::add).join();
+
+        assertEquals(progress.stream().sorted().toList(), progress);
+        assertEquals(500, progress.getLast());
+    }
+
+    @Test
+    void failsWithoutWaitingForPagesStillRunningAndStopsProgress() throws Exception {
+        CountDownLatch slowPageStarted = new CountDownLatch(1);
+        CountDownLatch releaseSlowPage = new CountDownLatch(1);
+        CountDownLatch slowPageDone = new CountDownLatch(1);
+        servePages(page -> {
+            if (page == 1) {
+                slowPageStarted.countDown();
+                await(releaseSlowPage);
+                slowPageDone.countDown();
+                return reports(95, page);
+            }
+            await(slowPageStarted);
+            throw new IllegalStateException("API down");
+        });
+        AtomicInteger progressCalls = new AtomicInteger();
+
+        CompletableFuture<List<ModerationReportFX>> load =
+                instance.getAllReportsPaged(PAGE_SIZE, 2, loaded -> progressCalls.incrementAndGet());
+        try {
+            assertThrows(ExecutionException.class, () -> load.get(5, TimeUnit.SECONDS));
+        } finally {
+            releaseSlowPage.countDown();
+        }
+        await(slowPageDone);
+        Thread.sleep(100); // the slow worker would report its page right after this
+        assertEquals(0, progressCalls.get());
     }
 
     @Test
@@ -88,7 +154,7 @@ class ModerationReportServiceTest {
             if (page == 3) {
                 throw new IllegalStateException("API down");
             }
-            return reports(95, page, 0);
+            return reports(95, page);
         });
 
         assertThrows(CompletionException.class,
@@ -100,12 +166,8 @@ class ModerationReportServiceTest {
         CountDownLatch allWorkersBusy = new CountDownLatch(4);
         servePages(page -> {
             allWorkersBusy.countDown();
-            try {
-                assertTrue(allWorkersBusy.await(5, TimeUnit.SECONDS), "requests were sent one after another");
-            } catch (InterruptedException e) {
-                throw new IllegalStateException(e);
-            }
-            return reports(35, page, 0);
+            await(allWorkersBusy);
+            return reports(35, page);
         });
 
         assertEquals(35, instance.getAllReportsPaged(PAGE_SIZE, 4, loaded -> {}).join().size());
@@ -116,7 +178,7 @@ class ModerationReportServiceTest {
         when(fafApi.getPageWithFields(eq(ModerationReport.class), any(), anyMap(), anyInt(), anyInt()))
                 .thenThrow(HttpClientErrorException.create(HttpStatus.BAD_REQUEST, "", HttpHeaders.EMPTY, new byte[0], null));
         when(fafApi.getPage(eq(ModerationReport.class), any(), anyInt(), anyInt(), anyMap()))
-                .thenAnswer(invocation -> reports(35, invocation.<Integer>getArgument(3), 0));
+                .thenAnswer(invocation -> reports(35, invocation.<Integer>getArgument(3)));
 
         assertEquals(idsDownFrom(35), ids(instance.getAllReportsPaged(PAGE_SIZE, 2, loaded -> {}).join()));
     }
@@ -134,16 +196,24 @@ class ModerationReportServiceTest {
         when(fafApi.getPageWithFields(eq(ModerationReport.class), any(), anyMap(), anyInt(), anyInt()))
                 .thenAnswer(invocation -> {
                     requests.incrementAndGet();
+                    lastRoute.set(invocation.<ElideNavigatorOnCollection<ModerationReport>>getArgument(1).build());
                     return pages.apply(invocation.<Integer>getArgument(4));
                 });
     }
 
-    /** Page {@code page} of the reports {@code total}..1, starting {@code shift} rows earlier. */
-    private static List<ModerationReport> reports(int total, int page, int shift) {
-        int newest = total - (page - 1) * PAGE_SIZE + shift;
-        return IntStream.range(0, PAGE_SIZE)
-                .map(row -> newest - row)
-                .filter(id -> id >= 1)
+    private static void await(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(5, TimeUnit.SECONDS), "timed out waiting for another request");
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Page {@code page} of the reports 1..{@code total}, oldest first. */
+    private static List<ModerationReport> reports(int total, int page) {
+        int oldest = (page - 1) * PAGE_SIZE + 1;
+        return IntStream.range(oldest, oldest + PAGE_SIZE)
+                .filter(id -> id <= total)
                 .mapToObj(id -> {
                     ModerationReport report = new ModerationReport();
                     report.setId(String.valueOf(id));

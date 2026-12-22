@@ -11,6 +11,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestTemplate;
 import java.io.InterruptedIOException;
 import java.nio.channels.ClosedByInterruptException;
@@ -37,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -229,6 +234,25 @@ class FafApiCommunicationServiceTest {
         verify(restTemplate).getForObject(
                 org.mockito.ArgumentMatchers.eq("/data/mapVersion?page[size]=10&page[number]=2&fields[mapVersion]=width,height"),
                 any(Class.class), any(Map.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 500})
+    void onlyARejectedFieldListIsLeftToTheCaller(int status) throws Exception {
+        ApplicationEventPublisher publisher = mock();
+        RuntimeException failure = status == 400
+                ? HttpClientErrorException.create(HttpStatus.BAD_REQUEST, "", HttpHeaders.EMPTY, new byte[0], null)
+                : HttpServerErrorException.create(HttpStatus.INTERNAL_SERVER_ERROR, "", HttpHeaders.EMPTY, new byte[0], null);
+        FafApiCommunicationService service = failingRequestService(publisher, failure, false);
+
+        assertSame(failure, assertThrows(RuntimeException.class, () -> service.getPageWithFields(MapVersion.class,
+                ElideNavigator.of(MapVersion.class).collection(), Map.of("mapVersion", List.of("width")), 10, 1)));
+        verify(publisher, status == 400 ? never() : times(1))
+                .publishEvent(any(com.faforever.moderatorclient.api.event.FafApiFailGetEvent.class));
+
+        assertThrows(RuntimeException.class, () -> fetchPage(service, false));
+        verify(publisher, times(status == 400 ? 1 : 2))
+                .publishEvent(any(com.faforever.moderatorclient.api.event.FafApiFailGetEvent.class));
     }
 
     private FafApiCommunicationService failingRequestService(ApplicationEventPublisher publisher,

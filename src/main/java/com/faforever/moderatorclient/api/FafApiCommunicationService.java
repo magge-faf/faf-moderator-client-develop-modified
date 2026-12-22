@@ -30,6 +30,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.util.DefaultUriBuilderFactory;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestOperations;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
@@ -432,7 +433,8 @@ public class FafApiCommunicationService {
     /**
      * Like getPage, but the server sends only the given fields of each JSON:API type. Without this it also looks up
      * the ids of every relationship of every record, included or not. Once any type is listed, a type that is
-     * missing here comes back without any fields. The server rejects unknown field names with a 400.
+     * missing here comes back without any fields. The server rejects unknown field names with a 400, which is
+     * thrown without publishing a {@link FafApiFailGetEvent}.
      */
     public <T extends ElideEntity> List<T> getPageWithFields(Class<T> clazz, ElideNavigatorOnCollection<T> routeBuilder,
                                                              Map<String, List<String>> fieldsByType, int pageSize, int page) {
@@ -461,7 +463,9 @@ public class FafApiCommunicationService {
                     Array.newInstance(clazz, 0).getClass(),
                     params);
         } catch (RuntimeException t) {
-            if (isInterruptedRequest(t)) {
+            // A rejected field list is up to the caller, who can still ask for the full records.
+            boolean fieldsRejected = !extraQuery.isEmpty() && t instanceof HttpClientErrorException.BadRequest;
+            if (fieldsRejected || isInterruptedRequest(t)) {
                 throw t;
             }
             log.error("API returned error on getPage for route ''{}''", route, t);
