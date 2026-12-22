@@ -218,6 +218,19 @@ class FafApiCommunicationServiceTest {
         }
     }
 
+    @Test
+    void getPageWithFieldsAsksOnlyForTheGivenFields() throws Exception {
+        FafApiCommunicationService service = failingRequestService(mock(), new IllegalStateException(), false);
+        RestTemplate restTemplate = (RestTemplate) service.getRestTemplate();
+
+        assertThrows(IllegalStateException.class, () -> service.getPageWithFields(MapVersion.class,
+                ElideNavigator.of(MapVersion.class).collection(), Map.of("mapVersion", List.of("width", "height")), 10, 2));
+
+        verify(restTemplate).getForObject(
+                org.mockito.ArgumentMatchers.eq("/data/mapVersion?page[size]=10&page[number]=2&fields[mapVersion]=width,height"),
+                any(Class.class), any(Map.class));
+    }
+
     private FafApiCommunicationService failingRequestService(ApplicationEventPublisher publisher,
                                                               RuntimeException failure,
                                                               boolean interruptThread) throws Exception {

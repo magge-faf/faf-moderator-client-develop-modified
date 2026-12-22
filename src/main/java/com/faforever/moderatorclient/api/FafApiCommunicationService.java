@@ -425,15 +425,33 @@ public class FafApiCommunicationService {
         return getPage(clazz, routeBuilder, pageSize, page, CollectionUtils.toMultiValueMap(multiValues));
     }
 
+    public <T extends ElideEntity> List<T> getPage(Class<T> clazz, ElideNavigatorOnCollection<T> routeBuilder, int pageSize, int page, MultiValueMap<String, String> params) {
+        return getPage(clazz, routeBuilder, pageSize, page, params, "");
+    }
+
+    /**
+     * Like getPage, but the server sends only the given fields of each JSON:API type. Without this it also looks up
+     * the ids of every relationship of every record, included or not. Once any type is listed, a type that is
+     * missing here comes back without any fields. The server rejects unknown field names with a 400.
+     */
+    public <T extends ElideEntity> List<T> getPageWithFields(Class<T> clazz, ElideNavigatorOnCollection<T> routeBuilder,
+                                                             Map<String, List<String>> fieldsByType, int pageSize, int page) {
+        String fieldsQuery = fieldsByType.entrySet().stream()
+                .map(entry -> "&fields[" + entry.getKey() + "]=" + String.join(",", entry.getValue()))
+                .collect(Collectors.joining());
+        return getPage(clazz, routeBuilder, pageSize, page, CollectionUtils.toMultiValueMap(Map.of()), fieldsQuery);
+    }
+
     @SuppressWarnings("unchecked")
     @SneakyThrows
-    public <T extends ElideEntity> List<T> getPage(Class<T> clazz, ElideNavigatorOnCollection<T> routeBuilder, int pageSize, int page, MultiValueMap<String, String> params) {
+    private <T extends ElideEntity> List<T> getPage(Class<T> clazz, ElideNavigatorOnCollection<T> routeBuilder, int pageSize, int page,
+                                                    MultiValueMap<String, String> params, String extraQuery) {
         checkRateLimit();
         authorizedLatch.await();
         String route = routeBuilder
                 .pageSize(pageSize)
                 .pageNumber(page)
-                .build();
+                .build() + extraQuery;
         cycleAvoidingMappingContext.clearCache();
         log.debug("Sending API request: {}", route);
 

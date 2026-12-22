@@ -3,22 +3,50 @@ package com.faforever.moderatorclient.api.domain;
 
 import com.faforever.commons.api.dto.ModerationReport;
 import com.faforever.commons.api.elide.ElideNavigator;
+import com.faforever.commons.api.elide.ElideNavigatorOnCollection;
 import com.faforever.moderatorclient.api.FafApiCommunicationService;
 import com.faforever.moderatorclient.mapstruct.ModerationReportMapper;
 import com.faforever.moderatorclient.ui.domain.ModerationReportFX;
 import com.google.common.collect.ImmutableMap;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
 
 @Service
 @Slf4j
 public class ModerationReportService {
+
+	/**
+	 * What the client uses of a report. Everything else is left out because the server would look it up for every
+	 * record, such as all players of each game or all other reports of each player. Names must exist on the server.
+	 */
+	static final Map<String, List<String>> REPORT_FIELDS = Map.of(
+			"moderationReport", List.of("createTime", "updateTime", "reportDescription", "reportStatus",
+					"gameIncidentTimecode", "moderatorNotice", "moderatorPrivateNote",
+					"reporter", "game", "lastModerator", "reportedUsers"),
+			"player", List.of("createTime", "updateTime", "login", "email", "userAgent", "recentIpAddress", "lastLogin", "bans"),
+			"banInfo", List.of("createTime", "updateTime", "reason", "expiresAt", "level",
+					"revokeReason", "revokeTime", "author", "revokeAuthor"),
+			"game", List.of("name", "startTime", "endTime", "validity", "mapVersion"),
+			"mapVersion", List.of("width", "height", "thumbnailUrlLarge")
+	);
+
+	/** Set once the server rejected {@link #REPORT_FIELDS}: slower full requests are better than no reports. */
+	private volatile boolean reportFieldsRejected;
 
 	private final ModerationReportMapper moderationReportMapper;
 	private final FafApiCommunicationService fafApi;
@@ -32,70 +60,99 @@ public class ModerationReportService {
 		fafApi.patch(ElideNavigator.of(ModerationReport.class).id(dto.getId()), dto);
 	}
 
-	public CompletableFuture<List<ModerationReportFX>> getAllReportsPaged(int pageSize, int batchSize) {
+	/**
+	 * Loads every report, newest first. The server resolves the players, game and bans of each report one by one,
+	 * so a single huge page is slow; several workers fetching smaller pages side by side share that work.
+	 * Any failed page fails the whole load, so an incomplete list is never returned as complete.
+	 *
+	 * @param loadedCountConsumer receives the number of reports fetched so far; called from worker threads
+	 */
+	public CompletableFuture<List<ModerationReportFX>> getAllReportsPaged(int pageSize, int parallelism, IntConsumer loadedCountConsumer) {
 		return CompletableFuture.supplyAsync(() -> {
-			List<ModerationReportFX> allReports = new ArrayList<>();
-			int currentPage = 1;
-			boolean hasMore = true;
+			long start = System.nanoTime();
+			Map<Integer, List<ModerationReport>> pages = fetchAllPages(pageSize, parallelism, loadedCountConsumer);
 
-			while (hasMore) {
-				List<CompletableFuture<List<ModerationReportFX>>> futures = new ArrayList<>();
-
-				// Fire a batch of requests in parallel
-				for (int i = 0; i < batchSize; i++) {
-					int page = currentPage + i;
-					futures.add(getPageOfReports(page, pageSize));
-				}
-
-				// Wait for all futures to complete and collect results
-				List<List<ModerationReportFX>> batchResults = futures.stream()
-						.map(future -> {
-							try {
-								return future.join();
-							} catch (CompletionException e) {
-								// A missing page would look like the end of the data, so fail the whole load
-								// instead of returning it as complete.
-								throw e;
-							} catch (RuntimeException e) {
-								throw new CompletionException(e);
-							}
-						})
-						.toList();
-
-				// Add results to the main list in page order
-				for (List<ModerationReportFX> result : batchResults) {
-					allReports.addAll(result);
-				}
-
-				// If any page returned less than pageSize, we reached the end
-				hasMore = batchResults.stream().allMatch(r -> r.size() == pageSize);
-
-				currentPage += batchSize;
-			}
-
-			return allReports;
+			// A report created during the load moves the rows down, so the last report of one page can come
+			// back as the first of the next one.
+			Map<String, ModerationReport> reportsById = new LinkedHashMap<>();
+			pages.values().forEach(page -> page.forEach(report -> reportsById.putIfAbsent(report.getId(), report)));
+			List<ModerationReportFX> reports = reportsById.values().stream()
+					.map(moderationReportMapper::map)
+					.collect(Collectors.toList());
+			log.info("Loaded {} reports with {} requests in {} ms", reports.size(), pages.size(),
+					TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+			return reports;
 		});
 	}
 
-	public CompletableFuture<List<ModerationReportFX>> getPageOfReports(int page, int pageSize) {
-		return CompletableFuture.supplyAsync(() -> {
-			List<ModerationReport> reports = fafApi.getPage(
-					ModerationReport.class,
-					ElideNavigator.of(ModerationReport.class)
-							.collection()
-							.addInclude("reporter")
-							.addInclude("reporter.bans")
-							.addInclude("game")
-							.addInclude("game.mapVersion")
-							.addInclude("lastModerator")
-							.addInclude("reportedUsers")
-							.addInclude("reportedUsers.bans")
-							.addSortingRule("id", false),
-					pageSize,
-					page,
-					ImmutableMap.of()
-			);
-			return reports.stream().map(moderationReportMapper::map).collect(Collectors.toList());
+	/** Every page by its number. Each worker takes the next page as soon as it is free, until one page is not full. */
+	private Map<Integer, List<ModerationReport>> fetchAllPages(int pageSize, int parallelism, IntConsumer loadedCountConsumer) {
+		Map<Integer, List<ModerationReport>> pages = new ConcurrentSkipListMap<>();
+		AtomicInteger nextPage = new AtomicInteger(1);
+		AtomicInteger loadedCount = new AtomicInteger();
+		AtomicBoolean finished = new AtomicBoolean();
+		ExecutorService executor = Executors.newFixedThreadPool(parallelism, runnable -> {
+			Thread thread = new Thread(runnable, "report-page-loader");
+			thread.setDaemon(true);
+			return thread;
 		});
+
+		try {
+			List<CompletableFuture<Void>> workers = new ArrayList<>();
+			for (int i = 0; i < parallelism; i++) {
+				workers.add(CompletableFuture.runAsync(() -> {
+					try {
+						while (!finished.get()) {
+							int page = nextPage.getAndIncrement();
+							List<ModerationReport> reports = fetchPage(page, pageSize);
+							pages.put(page, reports);
+							if (reports.size() < pageSize) {
+								finished.set(true);
+							}
+							loadedCountConsumer.accept(loadedCount.addAndGet(reports.size()));
+						}
+					} catch (RuntimeException e) {
+						// The load has failed: do not spend further requests on it.
+						finished.set(true);
+						throw e;
+					}
+				}, executor));
+			}
+			CompletableFuture.allOf(workers.toArray(CompletableFuture[]::new)).join();
+			return pages;
+		} finally {
+			executor.shutdown();
+		}
+	}
+
+	public CompletableFuture<List<ModerationReportFX>> getPageOfReports(int page, int pageSize) {
+		return CompletableFuture.supplyAsync(() -> fetchPage(page, pageSize).stream()
+				.map(moderationReportMapper::map)
+				.collect(Collectors.toList()));
+	}
+
+	private List<ModerationReport> fetchPage(int page, int pageSize) {
+		if (!reportFieldsRejected) {
+			try {
+				return fafApi.getPageWithFields(ModerationReport.class, reportNavigator(), REPORT_FIELDS, pageSize, page);
+			} catch (HttpClientErrorException.BadRequest e) {
+				log.warn("The API rejected the reduced report fields, loading full reports instead", e);
+				reportFieldsRejected = true;
+			}
+		}
+		return fafApi.getPage(ModerationReport.class, reportNavigator(), pageSize, page, ImmutableMap.of());
+	}
+
+	private static ElideNavigatorOnCollection<ModerationReport> reportNavigator() {
+		return ElideNavigator.of(ModerationReport.class)
+				.collection()
+				.addInclude("reporter")
+				.addInclude("reporter.bans")
+				.addInclude("game")
+				.addInclude("game.mapVersion")
+				.addInclude("lastModerator")
+				.addInclude("reportedUsers")
+				.addInclude("reportedUsers.bans")
+				.addSortingRule("id", false);
 	}
 }
