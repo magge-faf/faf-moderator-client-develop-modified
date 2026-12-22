@@ -86,8 +86,13 @@ dependencies {
     implementation 'org.apache.httpcomponents.client5:httpclient5:5.7'
 }
 
+// Without a limit the heap may grow to a quarter of the PC's memory, and G1 seldom gives any of it back.
+// The periodic collection returns what loading the reports needed only for a moment.
+def memoryJvmArgs = ['-Xmx3g', '-XX:MinHeapFreeRatio=10', '-XX:MaxHeapFreeRatio=30', '-XX:G1PeriodicGCInterval=60000']
+
 application {
     mainClass.set('com.faforever.moderatorclient.Launcher')
+    applicationDefaultJvmArgs = memoryJvmArgs
 }
 
 group = 'com.faforever'
@@ -106,12 +111,12 @@ tasks.withType(CreateStartScripts).each { task ->
         String text = task.windowsScript.text
         // Replaces the per file classpath (which are all jars in "lib") with a wildcard on lib
         text = text.replaceFirst(/(set CLASSPATH=%APP_HOME%\\lib\\).*/, { "${it[1]}*" })
-        text = text.replaceFirst(/(?m)^set DEFAULT_JVM_OPTS=.*/, 'set DEFAULT_JVM_OPTS="-Dfaf.app.home=%APP_HOME%"')
+        text = text.replaceFirst(/(?m)^set DEFAULT_JVM_OPTS=.*/, 'set DEFAULT_JVM_OPTS="-Dfaf.app.home=%APP_HOME%" ' + memoryJvmArgs.collect { "\"$it\"" }.join(' '))
         task.windowsScript.write text
 
         text = task.unixScript.text
         // Inner \" quoting keeps "-Dfaf.app.home=$APP_HOME" a single xargs token even if APP_HOME has spaces
-        text = text.replace('DEFAULT_JVM_OPTS=""', 'DEFAULT_JVM_OPTS="\\"-Dfaf.app.home=$APP_HOME\\""')
+        text = text.replaceFirst(/(?m)^DEFAULT_JVM_OPTS=.*/, { 'DEFAULT_JVM_OPTS="\\"-Dfaf.app.home=$APP_HOME\\" ' + memoryJvmArgs.join(' ') + '"' })
         task.unixScript.write text
     }
 }
