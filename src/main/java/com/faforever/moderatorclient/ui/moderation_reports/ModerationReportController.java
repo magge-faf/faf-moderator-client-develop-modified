@@ -281,6 +281,8 @@ public class ModerationReportController implements Controller<Region> {
     private List<ReplayTimelineEntry> currentReplayTimeline = new ArrayList<>();
     private Image replayMapPreview;
     private Map<String, Color> currentReplayPlayerColors = new LinkedHashMap<>();
+    /** The player colors plus one for every other name that drew or marked something on the map. */
+    private Map<String, Color> currentReplayMapColors = Map.of();
     private Timeline replayPlaybackTimeline;
     private boolean synchronizingReplayTimelineSelection;
     private boolean selectingReplayTimelineFromUser;
@@ -3303,6 +3305,8 @@ public class ModerationReportController implements Controller<Region> {
                     renderReplayDetailEntries(replayDetailEntries);
                     stopReplayPlayback();
                     currentReplayPlayerColors = extractReplayPlayerColors(replayDataParser);
+                    currentReplayMapColors = replayMapColors(currentReplayPlayerColors, currentPaintingStrokes,
+                            currentReplayMapMarkers);
                     currentReplayPlayerFactions = extractReplayPlayerFactions(replayDataParser, replayTimelineData);
                     replayMapPreview = mapPreview.image();
                     replayMapWidth = mapPreview.width();
@@ -4495,6 +4499,18 @@ public class ModerationReportController implements Controller<Region> {
         return table.getFloat(String.valueOf(index));
     }
 
+    /** One color per name, from all strokes and markers, so colors stay stable while the time changes. */
+    private static Map<String, Color> replayMapColors(Map<String, Color> playerColors,
+                                                      List<PaintingBrushStroke> strokes,
+                                                      List<ReplayMapMarker> markers) {
+        Map<String, Color> colors = new LinkedHashMap<>(playerColors);
+        Stream.concat(strokes.stream().map(PaintingBrushStroke::playerName),
+                        markers.stream().map(ReplayMapMarker::playerName))
+                .forEach(player -> colors.computeIfAbsent(player,
+                        ignored -> PAINTING_PLAYER_COLORS[colors.size() % PAINTING_PLAYER_COLORS.length]));
+        return colors;
+    }
+
     private void renderReplayMap(List<PaintingBrushStroke> strokes, java.time.Duration limit) {
         GraphicsContext gc = paintingCanvas.getGraphicsContext2D();
         double w = paintingCanvas.getWidth();
@@ -4533,17 +4549,6 @@ public class ModerationReportController implements Controller<Region> {
             return;
         }
 
-        // Assign one color per player using all strokes for a stable legend
-        Map<String, Color> playerColors = new LinkedHashMap<>(currentReplayPlayerColors);
-        for (PaintingBrushStroke s : currentPaintingStrokes) {
-            playerColors.computeIfAbsent(s.playerName(),
-                    name -> PAINTING_PLAYER_COLORS[playerColors.size() % PAINTING_PLAYER_COLORS.length]);
-        }
-        for (ReplayMapMarker marker : currentReplayMapMarkers) {
-            playerColors.computeIfAbsent(marker.playerName(),
-                    name -> PAINTING_PLAYER_COLORS[playerColors.size() % PAINTING_PLAYER_COLORS.length]);
-        }
-
         // Draw the visible (filtered) strokes
         gc.setLineWidth(2.0);
         gc.setLineCap(StrokeLineCap.ROUND);
@@ -4551,7 +4556,7 @@ public class ModerationReportController implements Controller<Region> {
         for (PaintingBrushStroke stroke : strokes) {
             List<float[]> pts = stroke.points();
             if (pts.isEmpty()) continue;
-            Color c = playerColors.getOrDefault(stroke.playerName(), Color.WHITE);
+            Color c = currentReplayMapColors.getOrDefault(stroke.playerName(), Color.WHITE);
             if (pts.size() == 1) {
                 gc.setFill(c);
                 double cx = padding + (pts.get(0)[0] - paintingMinX) * scale;
@@ -4570,15 +4575,16 @@ public class ModerationReportController implements Controller<Region> {
             gc.stroke();
         }
 
+        long markerFadeMillis = replayMarkerFadeMillis();
         for (ReplayMapMarker marker : currentReplayMapMarkers) {
             boolean visible = marker.type() == ReplayMapMarkerType.START_POSITION
-                    || Math.abs(marker.time().minus(limit).toMillis()) <= replayMarkerFadeMillis();
+                    || Math.abs(marker.time().minus(limit).toMillis()) <= markerFadeMillis;
             if (!visible) continue;
             double x = padding + (marker.x() - paintingMinX) * scale;
             double y = padding + (marker.z() - paintingMinZ) * scale;
             if (marker.type() == ReplayMapMarkerType.START_POSITION) {
                 drawStartPositionBadge(gc, x, y, marker.playerName(),
-                        playerColors.getOrDefault(marker.playerName(), Color.WHITE));
+                        currentReplayMapColors.getOrDefault(marker.playerName(), Color.WHITE));
             } else {
                 Color markerColor = marker.type() == ReplayMapMarkerType.PING ? Color.GOLD : Color.ORANGERED;
                 gc.setStroke(markerColor);
@@ -4614,11 +4620,6 @@ public class ModerationReportController implements Controller<Region> {
 
         float range = Math.max(Math.max(paintingMaxX - paintingMinX, paintingMaxZ - paintingMinZ), 1f);
         double scale = (Math.min(width, height) - 2 * padding) / range;
-        Map<String, Color> playerColors = new LinkedHashMap<>(currentReplayPlayerColors);
-        for (PaintingBrushStroke stroke : currentPaintingStrokes) {
-            playerColors.computeIfAbsent(stroke.playerName(),
-                    name -> PAINTING_PLAYER_COLORS[playerColors.size() % PAINTING_PLAYER_COLORS.length]);
-        }
 
         gc.setLineWidth(2);
         gc.setLineCap(StrokeLineCap.ROUND);
@@ -4631,7 +4632,7 @@ public class ModerationReportController implements Controller<Region> {
             if (points.isEmpty()) {
                 continue;
             }
-            Color color = playerColors.getOrDefault(stroke.playerName(), Color.WHITE);
+            Color color = currentReplayMapColors.getOrDefault(stroke.playerName(), Color.WHITE);
             double startX = padding + (points.getFirst()[0] - paintingMinX) * scale;
             double startY = padding + (points.getFirst()[1] - paintingMinZ) * scale;
             if (points.size() == 1) {
@@ -4656,6 +4657,7 @@ public class ModerationReportController implements Controller<Region> {
         currentReplayMapMarkers = List.of();
         currentReplayTimeline = List.of();
         currentReplayPlayerColors = Map.of();
+        currentReplayMapColors = Map.of();
         currentReplayPlayerFactions = Map.of();
         replayMapPreview = null;
         replayMapWidth = 0;
