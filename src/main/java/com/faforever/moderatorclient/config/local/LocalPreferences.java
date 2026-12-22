@@ -894,6 +894,7 @@ public class LocalPreferences {
         boolean showIrcLocalLog = true;
         boolean mentionSoundEnabled = true;
         boolean mentionToastEnabled = true;
+        boolean showOfflineUsers = false;
         String selectedChannel = "#aeolus";
         List<String> autoJoinChannels = new ArrayList<>(List.of("#aeolus", "#moderators"));
     }

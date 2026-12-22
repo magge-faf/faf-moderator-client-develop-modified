@@ -26,14 +26,14 @@ class UserManagerTest {
     }
 
     @Test
-    void replacesUsersFromWhoQueryAndTracksMembership() {
+    void replacesUsersFromNamesAndTracksMembership() {
         UserManager userManager = new UserManager();
         userManager.addUser("#aeolus", "existing");
 
-        userManager.startWhoQuery("#aeolus");
-        userManager.addWhoUser("#aeolus", "alpha");
-        userManager.addWhoUser("#aeolus", "bravo");
-        userManager.completeWhoQuery("#aeolus");
+        userManager.startNames("#aeolus");
+        userManager.addName("#aeolus", "alpha");
+        userManager.addName("#aeolus", "bravo");
+        userManager.completeNames("#aeolus");
 
         assertEquals(List.of("alpha", "bravo"), userManager.getUsers("#aeolus"));
         assertEquals(List.of("#aeolus"), userManager.channelsContaining("alpha"));

@@ -4,14 +4,44 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 
 final class UserManager {
     private final Map<String, NavigableSet<String>> usersByChannel = new ConcurrentHashMap<>();
-    private final Map<String, NavigableSet<String>> pendingWhoUsersByChannel = new ConcurrentHashMap<>();
+    private final Map<String, NavigableSet<String>> pendingNamesByChannel = new ConcurrentHashMap<>();
+
+    /** Nicks of connected users in lower case. Everyone else in a channel is an account the server keeps there. */
+    private final Set<String> onlineNicks = ConcurrentHashMap.newKeySet();
+    private final Set<String> channelsWithKnownPresence = ConcurrentHashMap.newKeySet();
+
+    void setOnline(String nick, boolean online) {
+        if (online) {
+            onlineNicks.add(presenceKey(nick));
+        } else {
+            onlineNicks.remove(presenceKey(nick));
+        }
+    }
+
+    void markPresenceKnown(String channel) {
+        channelsWithKnownPresence.add(channel);
+    }
+
+    boolean isPresenceKnown(String channel) {
+        return channelsWithKnownPresence.contains(channel);
+    }
+
+    List<String> onlineOf(List<String> users) {
+        return users.stream().filter(user -> onlineNicks.contains(presenceKey(user))).toList();
+    }
+
+    private static String presenceKey(String nick) {
+        return stripPrefix(nick).toLowerCase(Locale.ROOT);
+    }
 
     void ensureChannel(String channel) {
         usersByChannel.computeIfAbsent(channel, ignored -> new ConcurrentSkipListSet<>(String.CASE_INSENSITIVE_ORDER));
@@ -25,7 +55,7 @@ final class UserManager {
                     .filter(nick -> !nick.isBlank())
                     .forEach(normalized::add);
         }
-        pendingWhoUsersByChannel.remove(channel);
+        pendingNamesByChannel.remove(channel);
         usersByChannel.put(channel, normalized);
     }
 
@@ -34,7 +64,7 @@ final class UserManager {
         String normalized = normalizeNick(nick);
         if (!normalized.isBlank()) {
             usersByChannel.get(channel).add(normalized);
-            pendingWhoUsersByChannel.computeIfPresent(channel, (ignored, users) -> {
+            pendingNamesByChannel.computeIfPresent(channel, (ignored, users) -> {
                 users.add(normalized);
                 return users;
             });
@@ -50,7 +80,7 @@ final class UserManager {
         if (users != null) {
             users.remove(normalized);
         }
-        NavigableSet<String> pendingUsers = pendingWhoUsersByChannel.get(channel);
+        NavigableSet<String> pendingUsers = pendingNamesByChannel.get(channel);
         if (pendingUsers != null) {
             pendingUsers.remove(normalized);
         }
@@ -62,12 +92,15 @@ final class UserManager {
         if (normalizedOld.isBlank() || normalizedNew.isBlank()) {
             return;
         }
+        if (onlineNicks.remove(presenceKey(oldNick))) {
+            onlineNicks.add(presenceKey(newNick));
+        }
         usersByChannel.values().forEach(users -> {
             if (users.remove(normalizedOld)) {
                 users.add(normalizedNew);
             }
         });
-        pendingWhoUsersByChannel.values().forEach(users -> {
+        pendingNamesByChannel.values().forEach(users -> {
             if (users.remove(normalizedOld)) {
                 users.add(normalizedNew);
             }
@@ -85,7 +118,7 @@ final class UserManager {
             users.removeIf(user -> stripPrefix(user).equalsIgnoreCase(normalizedNick));
             users.add(prefixedNick);
         }
-        NavigableSet<String> pendingUsers = pendingWhoUsersByChannel.get(channel);
+        NavigableSet<String> pendingUsers = pendingNamesByChannel.get(channel);
         if (pendingUsers != null) {
             pendingUsers.removeIf(user -> stripPrefix(user).equalsIgnoreCase(normalizedNick));
             pendingUsers.add(prefixedNick);
@@ -102,7 +135,7 @@ final class UserManager {
             users.removeIf(user -> stripPrefix(user).equalsIgnoreCase(normalizedNick));
             users.add(normalizedNick);
         }
-        NavigableSet<String> pendingUsers = pendingWhoUsersByChannel.get(channel);
+        NavigableSet<String> pendingUsers = pendingNamesByChannel.get(channel);
         if (pendingUsers != null) {
             pendingUsers.removeIf(user -> stripPrefix(user).equalsIgnoreCase(normalizedNick));
             pendingUsers.add(normalizedNick);
@@ -114,25 +147,27 @@ final class UserManager {
         if (normalized.isBlank()) {
             return;
         }
+        onlineNicks.remove(presenceKey(nick));
         usersByChannel.values().forEach(users -> users.remove(normalized));
-        pendingWhoUsersByChannel.values().forEach(users -> users.remove(normalized));
+        pendingNamesByChannel.values().forEach(users -> users.remove(normalized));
     }
 
-    void startWhoQuery(String channel) {
+    void startNames(String channel) {
         ensureChannel(channel);
-        pendingWhoUsersByChannel.put(channel, new ConcurrentSkipListSet<>(String.CASE_INSENSITIVE_ORDER));
+        channelsWithKnownPresence.remove(channel);
+        pendingNamesByChannel.put(channel, new ConcurrentSkipListSet<>(String.CASE_INSENSITIVE_ORDER));
     }
 
-    void addWhoUser(String channel, String nick) {
+    void addName(String channel, String nick) {
         String normalized = normalizeNick(nick);
         if (normalized.isBlank()) {
             return;
         }
-        pendingWhoUsersByChannel.computeIfAbsent(channel, ignored -> new ConcurrentSkipListSet<>(String.CASE_INSENSITIVE_ORDER)).add(normalized);
+        pendingNamesByChannel.computeIfAbsent(channel, ignored -> new ConcurrentSkipListSet<>(String.CASE_INSENSITIVE_ORDER)).add(normalized);
     }
 
-    void completeWhoQuery(String channel) {
-        NavigableSet<String> pendingUsers = pendingWhoUsersByChannel.remove(channel);
+    void completeNames(String channel) {
+        NavigableSet<String> pendingUsers = pendingNamesByChannel.remove(channel);
         if (pendingUsers != null) {
             usersByChannel.put(channel, new ConcurrentSkipListSet<>(pendingUsers));
         }
@@ -163,7 +198,9 @@ final class UserManager {
 
     void clear() {
         usersByChannel.clear();
-        pendingWhoUsersByChannel.clear();
+        onlineNicks.clear();
+        channelsWithKnownPresence.clear();
+        pendingNamesByChannel.clear();
     }
 
     private static String normalizeNick(String nick) {
