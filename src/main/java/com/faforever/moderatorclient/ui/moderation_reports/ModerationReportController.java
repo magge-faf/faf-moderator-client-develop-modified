@@ -290,6 +290,8 @@ public class ModerationReportController implements Controller<Region> {
     private float replayMapWidth;
     private float replayMapHeight;
     private float paintingMinX, paintingMinZ, paintingMaxX, paintingMaxZ;
+    /** Strokes on the overview as last drawn; it only grows or shrinks with the time. */
+    private long paintingOverviewStrokeCount;
     @FXML
     public TextField getModeratorEventsForReplayIdTextField;
     @FXML
@@ -2213,7 +2215,9 @@ public class ModerationReportController implements Controller<Region> {
             replayTimeTextField.setText(formatReplayTime(java.time.Duration.ofMillis(milliseconds)));
             java.time.Duration limit = java.time.Duration.ofMillis(milliseconds);
             renderReplayMap(visiblePaintingStrokes(limit), limit);
-            renderPaintingOverview(limit);
+            if (paintingOverviewStrokeCount(limit) != paintingOverviewStrokeCount) {
+                renderPaintingOverview(limit);
+            }
             synchronizeReplayTimeline(limit);
         });
         replayPlaybackTimeline = new Timeline(new KeyFrame(Duration.millis(100), event -> advanceReplayPlayback()));
@@ -4604,7 +4608,12 @@ public class ModerationReportController implements Controller<Region> {
         }
     }
 
+    private long paintingOverviewStrokeCount(java.time.Duration limit) {
+        return currentPaintingStrokes.stream().filter(stroke -> stroke.time().compareTo(limit) <= 0).count();
+    }
+
     private void renderPaintingOverview(java.time.Duration limit) {
+        paintingOverviewStrokeCount = paintingOverviewStrokeCount(limit);
         GraphicsContext gc = paintingOverviewCanvas.getGraphicsContext2D();
         double width = paintingOverviewCanvas.getWidth();
         double height = paintingOverviewCanvas.getHeight();
