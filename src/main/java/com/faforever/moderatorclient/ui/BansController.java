@@ -192,7 +192,7 @@ public class BansController implements Controller<HBox> {
             @Override
             protected Boolean call() throws Exception {
                 try {
-                    List<BanInfoFX> bans = banService.getLatestBans().get();
+                    List<BanInfoFX> bans = banService.getCompleteBans().get();
 
                     List<BanInfoFX> currentBansOfType = bans.stream()
                             .filter(ban -> ban.getBanStatus() == BanStatus.BANNED && ban.getDuration() == banDurationType)

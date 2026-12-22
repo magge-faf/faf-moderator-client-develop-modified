@@ -25,6 +25,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
@@ -137,34 +138,60 @@ public class BanService {
         applicationEventPublisher.publishEvent(new RefreshTokenRevocationEvent(playerId, status, detail));
     }
 
+    /** Every ban, newest first. Logs a warning if the server has more bans than it returned. */
     public CompletableFuture<List<BanInfoFX>> getLatestBans() {
-        return CompletableFuture.supplyAsync(() -> {
-            List<BanInfoFX> allBanInfos = new ArrayList<>();
-            int currentPage = 1;
-            List<BanInfo> banInfos;
+        return CompletableFuture.supplyAsync(() -> loadAllBans(false));
+    }
 
-            do {
-                banInfos = fafApi.getPage(BanInfo.class, ElideNavigator.of(BanInfo.class)
-                                .collection()
-                                .addInclude("player")
-                                .addInclude("author")
-                                .addInclude("revokeAuthor")
-                                .addSortingRule("createTime", false),
-                        environmentProperties.getMaxPageSizeBans(),
-                        currentPage,
-                        ImmutableMap.of()
-                );
+    /** Every ban, newest first. Fails rather than return an incomplete list, for callers that act on missing bans. */
+    public CompletableFuture<List<BanInfoFX>> getCompleteBans() {
+        return CompletableFuture.supplyAsync(() -> loadAllBans(true));
+    }
 
-                List<BanInfoFX> mappedBanInfos = banInfos.stream()
-                        .map(banInfoMapper::map)
-                        .toList();
-                allBanInfos.addAll(mappedBanInfos);
+    private List<BanInfoFX> loadAllBans(boolean failIfIncomplete) {
+        // Counted first: a ban added during the load may only make the list longer than expected.
+        OptionalLong expected = countBans();
+        List<BanInfoFX> allBanInfos = new ArrayList<>();
+        int pageSize = environmentProperties.getMaxPageSizeBans();
+        int currentPage = 1;
+        List<BanInfo> banInfos;
 
-                currentPage++;
-            } while (banInfos.size() == environmentProperties.getMaxPageSizeBans());
+        do {
+            banInfos = fafApi.getPage(BanInfo.class, ElideNavigator.of(BanInfo.class)
+                            .collection()
+                            .addInclude("player")
+                            .addInclude("author")
+                            .addInclude("revokeAuthor")
+                            .addSortingRule("createTime", false),
+                    pageSize,
+                    currentPage,
+                    ImmutableMap.of()
+            );
+            banInfos.stream().map(banInfoMapper::map).forEach(allBanInfos::add);
+            currentPage++;
+        } while (banInfos.size() == pageSize);
 
-            return allBanInfos;
-        });
+        long loaded = allBanInfos.stream().map(BanInfoFX::getId).distinct().count();
+        if (expected.isPresent() && loaded < expected.getAsLong()) {
+            String message = "Only " + loaded + " of " + expected.getAsLong() + " bans were loaded";
+            if (failIfIncomplete) {
+                throw new IllegalStateException(message);
+            }
+            log.warn(message);
+        } else {
+            log.info("Loaded {} bans, the server reported {}", loaded,
+                    expected.isPresent() ? expected.getAsLong() : "no total");
+        }
+        return allBanInfos;
+    }
+
+    private OptionalLong countBans() {
+        try {
+            return fafApi.count(ElideNavigator.of(BanInfo.class).collection());
+        } catch (RuntimeException e) {
+            log.warn("Could not count the bans on the server, so the loaded list cannot be checked", e);
+            return OptionalLong.empty();
+        }
     }
 
     public BanInfoFX getBanInfoById(String banInfoId) {
