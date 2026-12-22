@@ -5200,8 +5200,7 @@ public class ModerationReportController implements Controller<Region> {
             return;
         }
 
-        String url = "https://forum.faforever.com/search?term=" + userId +
-                "&in=titlesposts&matchWords=all&sortBy=relevance&sortDirection=desc&showAs=posts";
+        String url = ViewHelper.forumSearchUrl(userId);
 
         String browser = String.valueOf(localPreferences.getUi().getBrowserComboBox());
 

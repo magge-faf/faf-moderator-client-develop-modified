@@ -49,6 +49,13 @@
                             <Button text="Previous Search" onAction="#onUserPreviousSearch" mnemonicParsing="false"
                                     alignment="CENTER_LEFT"/>
                         </HBox>
+                        <HBox alignment="CENTER">
+                            <Button fx:id="searchForumButton" text="Search Forum" onAction="#onSearchForum" mnemonicParsing="false">
+                                <tooltip>
+                                    <Tooltip text="Search the forum for the ID of the user selected in the results"/>
+                                </tooltip>
+                            </Button>
+                        </HBox>
                     </VBox>
                 </TitledPane>
 

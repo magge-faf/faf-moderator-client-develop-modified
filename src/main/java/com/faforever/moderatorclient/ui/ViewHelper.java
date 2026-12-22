@@ -3105,6 +3105,19 @@ public class ViewHelper {
         return text;
     }
 
+    /** Forum search for posts and titles that mention the user id. */
+    public static String forumSearchUrl(String userId) {
+        return "https://forum.faforever.com/search?term=" + userId
+                + "&in=titlesposts&matchWords=all&sortBy=relevance&sortDirection=desc&showAs=posts";
+    }
+
+    public static void openForumSearch(String userId, LocalPreferences localPreferences) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        openUrlInConfiguredBrowser(forumSearchUrl(userId), localPreferences);
+    }
+
     private static void openUrlInConfiguredBrowser(String url, LocalPreferences localPreferences) {
         String browser = localPreferences == null ? null : String.valueOf(localPreferences.getUi().getBrowserComboBox());
 

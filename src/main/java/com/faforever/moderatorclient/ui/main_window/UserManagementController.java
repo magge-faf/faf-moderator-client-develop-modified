@@ -262,6 +262,7 @@ public class UserManagementController implements Controller<SplitPane> {
     public Button editBanButton;
     public TableView<PlayerFX> userSearchTableView;
     public Button compareUidsButton;
+    public Button searchForumButton;
     public TableView<NameRecordFX> userNameHistoryTableView;
     public TableView<BanInfoFX> userBansTableView;
     public TableView<TeamkillFX> userTeamkillsTableView;
@@ -605,6 +606,13 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     private void setupButtonBindings() {
+        ObservableList<PlayerFX> selectedUsers = userSearchTableView.getSelectionModel().getSelectedItems();
+        searchForumButton.disableProperty().bind(Bindings.size(selectedUsers).isNotEqualTo(1));
+        searchForumButton.textProperty().bind(Bindings.createStringBinding(
+                () -> selectedUsers.size() == 1 && selectedUsers.getFirst() != null
+                        ? "Search Forum: " + selectedUsers.getFirst().getRepresentation()
+                        : "Search Forum",
+                selectedUsers));
         addNoteButton.disableProperty().bind(userSearchTableView.getSelectionModel().selectedItemProperty().isNull());
         editNoteButton.disableProperty().bind(userNoteTableView.getSelectionModel().selectedItemProperty().isNull());
         giveAvatarButton.disableProperty().bind(
@@ -5124,6 +5132,15 @@ public class UserManagementController implements Controller<SplitPane> {
         if (resource != null) {
             pane.getStylesheets().add(resource.toExternalForm());
         }
+    }
+
+    /** Searches the forum for the id of the selected user, like the forum buttons in the Reports tab. */
+    public void onSearchForum() {
+        List<PlayerFX> selected = List.copyOf(userSearchTableView.getSelectionModel().getSelectedItems());
+        if (selected.size() != 1) {
+            return;
+        }
+        ViewHelper.openForumSearch(selected.getFirst().getId(), localPreferences);
     }
 
     public void onCompareUids() {
