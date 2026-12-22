@@ -384,6 +384,7 @@ public class UserService {
                     .addInclude("game")
                     .addInclude("player")
                     .addInclude("ratingChanges")
+                    .addInclude("ratingChanges.leaderboard")
                     .setFilter(ElideNavigator.qBuilder().string("game.id").in(new ArrayList<>(batch)));
             participants.addAll(fafApi.getAll(GamePlayerStats.class, route));
             processedGamesConsumer.accept(from + batch.size());
