@@ -2197,6 +2197,7 @@ public class UserManagementController implements Controller<SplitPane> {
 
     @FXML
     private void copyAccountsReferenceTextAndImage() {
+        addWaitingSmurfVillageRows(); // the last results may still wait for the next batch
         String referenceBody = extractForumReferenceBody();
         int rowCount = userSearchTableView.getItems().size();
         if (referenceBody == null || rowCount == 0) {
