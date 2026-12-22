@@ -1611,7 +1611,8 @@ public class UserManagementController implements Controller<SplitPane> {
 
             @Override
             protected void failed() {
-                Platform.runLater(() -> progressLabel.setText("Error during " + taskName + " check."));
+                log.error("Error during {} check", taskName, getException());
+                Platform.runLater(() -> progressLabel.setText("Error during " + taskName + " check, see the log."));
             }
 
             @Override
