@@ -125,6 +125,8 @@ public class UserManagementController implements Controller<SplitPane> {
     public CheckBox showOpenInNppButtonCheckBox;
     @FXML
     public CheckBox redoLastUserSearchOnStartupCheckBox;
+    @FXML
+    public CheckBox checkTemporaryBansOnStartupCheckBox;
     public Label userNotesLabel;
     @FXML
     public TextField maxMatchesBeforePromptSmurfVillageLookupTextField;
@@ -397,6 +399,10 @@ public class UserManagementController implements Controller<SplitPane> {
 
             int smurfCount = bansController.loadExistingBannedUserIds(SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH).size();
             checkSmurfManagementAccountsButton.setText("Run Smurf Management: " + smurfCount);
+
+            if (checkTemporaryBansOnStartupCheckBox.isSelected()) {
+                checkTemporaryBans(true);
+            }
         });
     }
 
@@ -1525,8 +1531,15 @@ public class UserManagementController implements Controller<SplitPane> {
     }
 
     public void handleCheckTemporaryBans() {
+        checkTemporaryBans(false);
+    }
+
+    /** @param keepTable add to the user table instead of replacing it, so a search redone at startup stays listed */
+    private void checkTemporaryBans(boolean keepTable) {
         smurfOutputTextArea.setText("");
-        clearUserSearchResults();
+        if (!keepTable) {
+            clearUserSearchResults();
+        }
         checkTemporaryBansButton.setDisable(true);
         checkTemporaryBansButton.setText("Check Temporary Bans (awaiting data...)");
         temporaryBanProgressLabel.setText("Fetching temporary bans...");
@@ -1536,16 +1549,16 @@ public class UserManagementController implements Controller<SplitPane> {
                 int count = bansController.loadExistingBannedUserIds(bansController.PATH_TEMP_BANNED_USERS_JSON).size();
                 checkTemporaryBansButton.setText("Check Temporary Bans: " + count);
                 checkTemporaryBansButton.setDisable(false);
-                processBannedUsers(bansController.PATH_TEMP_BANNED_USERS_JSON, temporaryBanProgressLabel, "temporary ban");
+                processBannedUsers(bansController.PATH_TEMP_BANNED_USERS_JSON, temporaryBanProgressLabel, "temporary ban", keepTable);
             });
         });
     }
 
     public void handleCheckSmurfManagementAccounts() {
-        processBannedUsers(SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, smurfManagementProgressLabel, "smurf management");
+        processBannedUsers(SmurfManagementController.SMURF_MANAGEMENT_USERS_JSON_PATH, smurfManagementProgressLabel, "smurf management", false);
     }
 
-    private void processBannedUsers(Path filePath, Label progressLabel, String taskName) {
+    private void processBannedUsers(Path filePath, Label progressLabel, String taskName, boolean keepTable) {
         if (!smurfVillageLookup.tryBeginRun()) {
             progressLabel.setText(SMURF_LOOKUP_ALREADY_RUNNING);
             return;
@@ -1554,7 +1567,9 @@ public class UserManagementController implements Controller<SplitPane> {
             smurfOutputTextArea.setText("");
         }
         captureSmurfCheckSettings(false);
-        clearUserSearchResults();
+        if (!keepTable) {
+            clearUserSearchResults();
+        }
         resetPreviousStateSmurfVillageLookup();
         Set<String> userIds = bansController.loadExistingBannedUserIds(filePath);
 

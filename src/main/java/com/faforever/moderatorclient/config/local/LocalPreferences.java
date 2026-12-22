@@ -610,6 +610,7 @@ public class LocalPreferences {
         boolean includeProcessorNameCheckBox = false;
         boolean includeManufacturerCheckBox = false;
         boolean redoLastUserSearchOnStartupCheckBox = false;
+        boolean checkTemporaryBansOnStartupCheckBox = false;
         boolean showForumAccountsReferenceButtonCheckBox = true;
         boolean showOpenInNppButtonCheckBox = true;
         boolean checkReplayDesyncsCheckBox = false;
