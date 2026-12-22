@@ -445,7 +445,13 @@ public class ModerationReportController implements Controller<Region> {
             return;
         }
         // read now, so a prompt edited in Settings after the replay loaded is the one copied
-        copyWithFeedback(copyAllForAiButton, buildAllForAiText(aiChatLog, aiModeratorEvents, gamingModeratorPrompt(report)));
+        copyWithFeedback(copyAllForAiButton,
+                buildAllForAiText(report, aiChatLog, aiModeratorEvents, gamingModeratorPrompt(report)));
+    }
+
+    /** One report's copy, headed by who reported whom and the report description. */
+    static String buildAllForAiText(ModerationReportFX report, String chatLog, String moderatorEvents, String prompt) {
+        return buildAllForAiText(reportSummaryLine(report) + "\n\n" + chatLog, moderatorEvents, prompt);
     }
 
     /** True while "Copy All for AI" downloads the replays of several selected reports. */

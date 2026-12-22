@@ -43,6 +43,16 @@ class ModerationReportControllerChatLogTest {
     }
 
     @Test
+    void allForAiOfOneReportStartsWithTheReportDescription() {
+        ModerationReportFX report = new ModerationReportFX();
+        report.setId("1");
+        report.setReportDescription("ctrl-k'd his base");
+
+        assertEquals("Report 1: ? -> ?: ctrl-k'd his base\n\nCHAT\n\nMODERATOR EVENTS\n\nEVENTS\n\nPROMPT\n",
+                ModerationReportController.buildAllForAiText(report, "CHAT", "EVENTS", "PROMPT"));
+    }
+
+    @Test
     void reportSummaryLineNamesReporterOffenderTimeAndDescription() {
         PlayerFX reporter = new PlayerFX();
         reporter.setId("62855");
