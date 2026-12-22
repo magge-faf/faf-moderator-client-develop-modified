@@ -1,5 +1,8 @@
 package com.faforever.moderatorclient.ui;
 
+import com.faforever.moderatorclient.ui.domain.BanInfoFX;
+import javafx.beans.property.SimpleStringProperty;
+import javafx.beans.property.StringProperty;
 import org.junit.jupiter.api.Test;
 
 import java.time.OffsetDateTime;
@@ -29,6 +32,22 @@ class ViewHelperTest {
         OffsetDateTime created = OffsetDateTime.parse("2024-09-27T22:09:26Z");
 
         assertThat(ViewHelper.formatLastEdit(created, created, true, OffsetDateTime.parse("2026-12-22T12:00:00Z")), is("unknown"));
+    }
+
+    @Test
+    void banDurationFollowsEveryChangeOfTheExpiry() {
+        OffsetDateTime created = OffsetDateTime.parse("2026-12-22T12:00:00Z");
+        BanInfoFX ban = new BanInfoFX();
+        ban.setCreateTime(created);
+        StringProperty shown = new SimpleStringProperty();
+        shown.bind(ViewHelper.banDurationText(ban));
+        assertThat(shown.get(), is("PERMANENT"));
+
+        ban.setExpiresAt(created.plusHours(5));
+        assertThat(shown.get(), is("5h"));
+
+        ban.setExpiresAt(null);
+        assertThat(shown.get(), is("PERMANENT"));
     }
 
     @Test

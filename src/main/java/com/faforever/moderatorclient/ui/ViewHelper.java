@@ -24,6 +24,7 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.faforever.moderatorclient.ui.domain.UniqueIdAssignmentFx;
 
 import javafx.beans.binding.Bindings;
+import javafx.beans.binding.StringBinding;
 import javafx.beans.property.ReadOnlyIntegerWrapper;
 import javafx.beans.property.SimpleObjectProperty;
 import javafx.beans.property.SimpleStringProperty;
@@ -348,13 +349,7 @@ public class ViewHelper {
         extractors.put(banStatusColumn, BanInfoFX::getBanStatus);
 
         TableColumn<BanInfoFX, String> banDurationColumn = new TableColumn<>("Duration");
-        banDurationColumn.setCellValueFactory(o -> Bindings.createStringBinding(() -> {
-            BanInfoFX banInfo = o.getValue();
-            return switch (banInfo.getDuration()) {
-                case PERMANENT -> "PERMANENT";
-                case TEMPORARY -> formatCompactBanDuration(banInfo);
-            };
-        }, o.getValue().durationProperty()));
+        banDurationColumn.setCellValueFactory(o -> banDurationText(o.getValue()));
         tableView.getColumns().add(banDurationColumn);
         extractors.put(banDurationColumn, BanInfoFX::getDuration);
 
@@ -442,6 +437,14 @@ public class ViewHelper {
         tableView.getColumns().add(updateTimeColumn);
 
         applyCopyContextMenus(tableView, extractors);
+    }
+
+    /** Observes the expiry itself: a binding hears of further changes only from a property it reads. */
+    static StringBinding banDurationText(BanInfoFX banInfo) {
+        return Bindings.createStringBinding(() -> switch (banInfo.getDuration()) {
+            case PERMANENT -> "PERMANENT";
+            case TEMPORARY -> formatCompactBanDuration(banInfo);
+        }, banInfo.expiresAtProperty());
     }
 
     private static String formatCompactBanDuration(BanInfoFX banInfo) {
