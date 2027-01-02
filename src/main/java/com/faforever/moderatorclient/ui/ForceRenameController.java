@@ -1,5 +1,6 @@
 package com.faforever.moderatorclient.ui;
 
+import com.faforever.commons.api.dto.ApiException;
 import com.faforever.moderatorclient.api.domain.UserService;
 import com.faforever.moderatorclient.ui.domain.PlayerFX;
 import javafx.scene.Parent;
@@ -10,6 +11,7 @@ import javafx.stage.Stage;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClientException;
 
 @Slf4j
 @Component
@@ -23,6 +25,13 @@ public class ForceRenameController implements Controller<Parent> {
     public GridPane root;
     public TextField newNameTextField;
     public Label oldNameLabel;
+    public Label errorLabel;
+
+    public void initialize() {
+        errorLabel.managedProperty().bind(errorLabel.visibleProperty());
+        errorLabel.setVisible(false);
+        newNameTextField.textProperty().addListener((observable, oldValue, newValue) -> errorLabel.setVisible(false));
+    }
 
     @Override
     public Parent getRoot() {
@@ -34,8 +43,27 @@ public class ForceRenameController implements Controller<Parent> {
     }
 
     public void submit() {
-        userService.updatePlayer(player.getId(), newNameTextField.getText());
+        errorLabel.setVisible(false);
+        try {
+            userService.updatePlayer(player.getId(), newNameTextField.getText());
+        } catch (ApiException e) {
+            // JsonApiErrorHandler already logged the status and the redacted response.
+            String reason = e.getMessage();
+            showError(reason == null || reason.isBlank() ? "The API rejected this username." : reason);
+            return;
+        } catch (RestClientException e) {
+            log.error("Force rename of player {} failed", player.getId(), e);
+            showError("The rename failed. See the error dialog for details.");
+            return;
+        }
         close();
+    }
+
+    private void showError(String message) {
+        errorLabel.setText(message);
+        errorLabel.setVisible(true);
+        root.getScene().getWindow().sizeToScene();
+        newNameTextField.requestFocus();
     }
 
     public void setPlayer(PlayerFX player) {

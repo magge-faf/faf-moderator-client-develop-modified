@@ -1,5 +1,6 @@
 package com.faforever.moderatorclient.api;
 
+import com.faforever.commons.api.dto.ApiException;
 import com.faforever.commons.api.dto.MeResult;
 import com.faforever.commons.api.elide.ElideEntity;
 import com.faforever.commons.api.elide.ElideNavigator;
@@ -33,7 +34,6 @@ import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestOperations;
 import org.springframework.web.client.RestTemplate;
-import org.springframework.web.util.UriComponentsBuilder;
 
 import java.io.InterruptedIOException;
 import java.io.Serializable;
@@ -247,12 +247,16 @@ public class FafApiCommunicationService {
 
     public void forceRenameUserName(String userId, String newName) {
         checkRateLimit();
-        String path = String.format("/users/%s/forceChangeUsername", userId);
-        String url = UriComponentsBuilder.fromPath(path).queryParam("newUsername", newName).toUriString();
+        // The RestTemplate encodes the variables; an already encoded URL would be encoded twice.
+        String url = "/users/{userId}/forceChangeUsername?newUsername={newUsername}";
         try {
-            restTemplate.exchange(url, HttpMethod.POST, null, Void.class, Map.of());
+            restTemplate.exchange(url, HttpMethod.POST, null, Void.class, Map.of("userId", userId, "newUsername", newName));
+        } catch (ApiException e) {
+            // The API rejected the name: the rename dialog shows the reason, so no global error dialog.
+            throw e;
         } catch (Throwable t) {
-            applicationEventPublisher.publishEvent(new FafApiFailModifyEvent(t, Void.class, url));
+            applicationEventPublisher.publishEvent(new FafApiFailModifyEvent(t, Void.class,
+                    "/users/" + userId + "/forceChangeUsername?newUsername=" + newName));
             throw t;
         }
     }

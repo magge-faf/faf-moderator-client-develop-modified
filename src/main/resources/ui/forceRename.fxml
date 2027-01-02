@@ -17,6 +17,7 @@
     <rowConstraints>
         <RowConstraints minHeight="30.0"/>
         <RowConstraints minHeight="30.0"/>
+        <RowConstraints/>
         <RowConstraints minHeight="30.0"/>
     </rowConstraints>
     <children>
@@ -24,7 +25,9 @@
         <Label fx:id="oldNameLabel" text="&lt;name&gt;" GridPane.columnIndex="1"/>
         <Label text="Rename to:" GridPane.rowIndex="1"/>
         <TextField fx:id="newNameTextField" promptText="New name" GridPane.columnIndex="1" GridPane.rowIndex="1"/>
-        <HBox alignment="CENTER_RIGHT" spacing="10.0" GridPane.columnIndex="1" GridPane.rowIndex="2"
+        <Label fx:id="errorLabel" minHeight="-Infinity" style="-fx-text-fill: red" wrapText="true"
+               GridPane.columnIndex="1" GridPane.rowIndex="2"/>
+        <HBox alignment="CENTER_RIGHT" spacing="10.0" GridPane.columnIndex="1" GridPane.rowIndex="3"
               GridPane.vgrow="NEVER">
             <children>
                 <Button onAction="#close" mnemonicParsing="false" text="Cancel"/>

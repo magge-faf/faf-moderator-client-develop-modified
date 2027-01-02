@@ -1,21 +1,27 @@
 package com.faforever.moderatorclient.api;
 
+import com.faforever.commons.api.dto.ApiException;
 import com.faforever.commons.api.dto.MeResult;
 import com.faforever.commons.api.dto.MapVersion;
 import com.faforever.commons.api.elide.ElideNavigator;
 import com.faforever.commons.api.elide.ElideNavigatorOnCollection;
 import com.faforever.moderatorclient.api.event.ApiAuthorizedEvent;
+import com.faforever.moderatorclient.api.event.FafApiFailModifyEvent;
 import com.faforever.moderatorclient.api.event.HydraAuthorizedEvent;
 import com.faforever.moderatorclient.config.EnvironmentProperties;
+import com.github.jasminb.jsonapi.ResourceConverter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.DefaultUriBuilderFactory;
 import java.io.InterruptedIOException;
 import java.nio.channels.ClosedByInterruptException;
 import org.springframework.context.ApplicationEventPublisher;
@@ -44,6 +50,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 
 class FafApiCommunicationServiceTest {
 
@@ -136,6 +144,44 @@ class FafApiCommunicationServiceTest {
         FafApiCommunicationService service = new FafApiCommunicationService(null, null, null, null, null, null, null, null, new EnvironmentProperties(), null);
 
         assertFalse(service.hasPermission("ROLE_ADMIN"));
+    }
+
+    @Test
+    void rejectedRenameReportsTheReasonWithoutGlobalErrorDialog() throws Exception {
+        ApplicationEventPublisher eventPublisher = mock();
+        FafApiCommunicationService service = renameServiceAnswering(eventPublisher, HttpStatus.UNPROCESSABLE_CONTENT,
+                "{\"errors\":[{\"detail\":\"The entered username is invalid: bad name\"}]}");
+
+        ApiException exception = assertThrows(ApiException.class, () -> service.forceRenameUserName("42", "bad name"));
+
+        assertThat(exception.getMessage(), is("The entered username is invalid: bad name"));
+        verify(eventPublisher, never()).publishEvent(any(Object.class));
+    }
+
+    @Test
+    void failedRenameStillPublishesTheFailure() throws Exception {
+        ApplicationEventPublisher eventPublisher = mock();
+        FafApiCommunicationService service = renameServiceAnswering(eventPublisher, HttpStatus.INTERNAL_SERVER_ERROR, "{}");
+
+        assertThrows(HttpServerErrorException.class, () -> service.forceRenameUserName("42", "bad name"));
+
+        verify(eventPublisher).publishEvent(any(FafApiFailModifyEvent.class));
+    }
+
+    private static FafApiCommunicationService renameServiceAnswering(
+            ApplicationEventPublisher eventPublisher, HttpStatus status, String body) throws Exception {
+        FafApiCommunicationService service = new FafApiCommunicationService(null, null, null, null, eventPublisher,
+                mock(), null, null, new EnvironmentProperties(), null);
+        RestTemplate restTemplate = new RestTemplate();
+        restTemplate.setUriTemplateHandler(new DefaultUriBuilderFactory("https://example.test"));
+        restTemplate.setErrorHandler(new JsonApiErrorHandler(new JsonApiMessageConverter(new ResourceConverter())));
+        MockRestServiceServer.bindTo(restTemplate).build()
+                .expect(requestTo("https://example.test/users/42/forceChangeUsername?newUsername=bad%20name"))
+                .andRespond(withStatus(status).contentType(MediaType.APPLICATION_JSON).body(body));
+        Field field = FafApiCommunicationService.class.getDeclaredField("restTemplate");
+        field.setAccessible(true);
+        field.set(service, restTemplate);
+        return service;
     }
 
     @Test
